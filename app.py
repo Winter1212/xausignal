@@ -174,13 +174,13 @@ FC_MIN_SCORE    = _env_int("FC_MIN_SCORE", 0)         # min SMC score (0 = off)
 FC_MIN_CONFIRMS = max(1, min(7, _env_int("FC_MIN_CONFIRMS", 3)))   # how many enabled checks must pass
 
 # ---------------------- RISK MANAGEMENT ----------------------
-ATR_LEN    = _env_int("ATR_LEN", 20)
-SL_MULT    = _env_float("SL_MULT", 1.5)
+ATR_LEN    = _env_int("ATR_LEN", 12)
+SL_MULT    = _env_float("SL_MULT", 0)
 SL_MIN_PTS = _env_float("SL_MIN_PTS", 10)
 SL_MAX_PTS = _env_float("SL_MAX_PTS", 10)
 RR1 = _env_float("RR1", 2.0)
 RR2 = _env_float("RR2", 2.0)
-LOCK_PTS   = _env_float("LOCK_PTS", 20)
+LOCK_PTS   = _env_float("LOCK_PTS", 0)
 SPREAD_PTS = _env_float("SPREAD_PTS", 0)
 
 # Fixed take-profit distance (price points). The whole trade closes here when

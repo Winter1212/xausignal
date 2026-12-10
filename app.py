@@ -14,37 +14,22 @@ from ea_control import register_ea_control
 inject_ea_ui = register_ea_control(app)
 
 # =====================================================================
-#  SYNCED WITH "Gold Signal Terminal v2.2 — Trend + SMC + Flow Proxy"
+#  SYNCED WITH "Gold Signal Terminal v3.0/v3.1 — Trend + SMC + Flow + HTF EMA"
 #
-#  v2.3 changes (bot):
-#   - FORCED daily trade now needs CONFIRMATION before it fires, exactly like
-#     the indicator's "Forced Trade Confirmation" group:
-#       FC_EMA_ALIGN, FC_PRICE_SIDE, FC_HTF, FC_ST_HOLD, FC_CANDLE,
-#       FC_PULLBACK, FC_MIN_SCORE, FC_MIN_CONFIRMS
-#     The forced trade fires once at least min(FC_MIN_CONFIRMS, enabled checks)
-#     checks pass (on top of the RSI + extension quality filters).
-#   - The "skip the day" rule (FORCE_SKIP_IF_NEVER_VALID) now looks at the
-#     full quality + confirmation result (same as the indicator).
-#   - /check, Telegram check message, dashboard and health show the forced
-#     confirmation progress (e.g. "2/3").
-#   - Trend and SMC logic are untouched. All default VALUES are unchanged.
+#  v3.1 changes (bot):
+#   - HTF EMA trend line filter (HTF_EMA_TIMEFRAME / HTF_EMA_LEN), non-repainting,
+#     combined (AND) with the HTF Supertrend filter.
+#   - SMC score is now 0-7: +1 pivot trend line respected, +1 London/NY killzone
+#     (New York time, DST-safe).
+#   - FORCED trade v3.1: majority-vote direction (9 votes), waits for a pullback
+#     + confirmation candle inside the window (fires anyway at the hard cutoff),
+#     SL beyond the last swing, separate smaller reward multiple (FQ_RR).
+#   - Defaults aligned with the indicator.
+#   - NOT ported: optional lower-timeframe volume delta (indicator default OFF);
+#     the bot keeps the tick-volume proxy.
 #
-#  v2.2 changes (execution / timing):
-#   - PNL_MODE defaults to "tp1_only": the WHOLE trade closes at TP1.
-#     TP1 is a fixed TP1_PTS (default 20 points) from entry. Set TP1_PTS=0
-#     to go back to SL x RR1.
-#   - ENTRY_MODE (default "live"): the entry in the alert is the CURRENT
-#     ask (BUY) / bid (SELL) at the moment the alert is sent, and SL/TP are
-#     rebuilt from that price (same point distances). ENTRY_MODE=signal_close
-#     keeps the old behaviour (close of the signal bar).
-#   - The alert shows SL/TP in POINTS too, a max-chase price, how many
-#     seconds after the candle close it was sent, and how far the live price
-#     is from the signal candle close.
-#   - AUTO_CHECK (default true): a background scheduler runs /check a few
-#     seconds after every candle close. Keep your cron as a backup.
-#     Run gunicorn with ONE worker.
-#   - One Capital.com session is reused for all requests inside /check.
-#   - A lock stops two /check calls (cron + scheduler) from running at once.
+#  v2.3: forced-trade confirmation layer (FC_*). v2.2: tp1_only, live entry,
+#  AUTO_CHECK scheduler. Run gunicorn with ONE worker.
 # =====================================================================
 
 
@@ -80,7 +65,7 @@ FORCE_TIMEZONE = os.environ.get("FORCE_TIMEZONE", "Asia/Phnom_Penh")
 ENABLE_TREND = _env_bool("ENABLE_TREND", True)
 ENABLE_SMC   = _env_bool("ENABLE_SMC",   _env_bool("USE_SMC_TRIGGER", True))
 ENABLE_FORCE = _env_bool("ENABLE_FORCE", _env_bool("GUARANTEE_DAILY_TRADE", True))
-# SMC only after the forced trade of the day has closed (indicator v2.1+)
+# SMC only after the forced trade of the day has closed
 SMC_AFTER_FORCE = _env_bool("SMC_AFTER_FORCE", True)
 
 # ---------------------- SESSION FILTERS ----------------------
@@ -119,66 +104,83 @@ FAST_LEN = _env_int("FAST_LEN", 30)
 SLOW_LEN = _env_int("SLOW_LEN", 60)
 USE_RSI  = _env_bool("USE_RSI", True)
 RSI_LEN  = _env_int("RSI_LEN", 25)
-RSI_OB   = _env_int("RSI_OB", 80)
-RSI_OS   = _env_int("RSI_OS", 40)
+RSI_OB   = _env_int("RSI_OB", 70)
+RSI_OS   = _env_int("RSI_OS", 30)
 
 ST_ATR_PERIOD   = _env_int("ST_ATR_PERIOD", 10)
 ST_FACTOR       = _env_float("ST_FACTOR", 2.0)
 ST_CONFIRM_BARS = _env_int("ST_CONFIRM_BARS", 2)
 
 USE_HTF        = _env_bool("USE_HTF", True)
-HTF_TIMEFRAME  = os.environ.get("HTF_TIMEFRAME", "2h")
+HTF_TIMEFRAME  = os.environ.get("HTF_TIMEFRAME", "1h")
 HTF_ATR_PERIOD = _env_int("HTF_ATR_PERIOD", 4)
 HTF_FACTOR     = _env_float("HTF_FACTOR", 8)
 
+# ---------------------- HTF EMA TREND LINE (v3) ----------------------
+USE_HTF_EMA       = _env_bool("USE_HTF_EMA", True)
+HTF_EMA_TIMEFRAME = os.environ.get("HTF_EMA_TIMEFRAME", "4h")
+HTF_EMA_LEN       = _env_int("HTF_EMA_LEN", 50)
+EMA_SLOPE_REQ     = _env_bool("EMA_SLOPE_REQ", False)
+
 # ---------------------- SMC ----------------------
 USE_SMC_GATE      = _env_bool("USE_SMC_GATE", True)
-GATE_MIN_SCORE    = _env_int("GATE_MIN_SCORE", 3)
+GATE_MIN_SCORE    = _env_int("GATE_MIN_SCORE", 2)
 TRIG_MIN_SCORE    = _env_int("TRIG_MIN_SCORE", 2)
 SWING_LEN         = _env_int("SWING_LEN", 4)
-SWEEP_LOOKBACK    = _env_int("SWEEP_LOOKBACK", 3)
-FVG_MIN_ATR       = _env_float("FVG_MIN_ATR", 1.5)
-ZONE_MAX_AGE      = _env_int("ZONE_MAX_AGE", 30)
-PD_LEN            = _env_int("PD_LEN", 15)
+SWEEP_LOOKBACK    = _env_int("SWEEP_LOOKBACK", 4)
+FVG_MIN_ATR       = _env_float("FVG_MIN_ATR", 0.6)
+ZONE_MAX_AGE      = _env_int("ZONE_MAX_AGE", 35)
+PD_LEN            = _env_int("PD_LEN", 40)
 USE_STRUCTURE_SL  = _env_bool("USE_STRUCTURE_SL", True)
 SL_BUFFER_PTS     = _env_float("SL_BUFFER_PTS", 2.0)
 
+USE_TL_SCORE      = _env_bool("USE_TL_SCORE", True)    # +1 score: pivot trend line respected
+USE_KZ_SCORE      = _env_bool("USE_KZ_SCORE", True)    # +1 score: London/NY killzone (NY time)
+
 USE_FLOW          = _env_bool("USE_FLOW", True)
-FLOW_LEN          = _env_int("FLOW_LEN", 15)
+FLOW_LEN          = _env_int("FLOW_LEN", 20)
 REQUIRE_VOL_SPIKE = _env_bool("REQUIRE_VOL_SPIKE", True)
-VOL_MULT          = _env_float("VOL_MULT", 1.5)
+VOL_MULT          = _env_float("VOL_MULT", 1.4)
 
 # ---------------------- ENTRY TIMING ----------------------
 USE_PULLBACK_ENTRY    = _env_bool("USE_PULLBACK_ENTRY", True)
-PULLBACK_MAX_ATR      = _env_float("PULLBACK_MAX_ATR", 1.2)
+PULLBACK_MAX_ATR      = _env_float("PULLBACK_MAX_ATR", 1.25)
 PULLBACK_TIMEOUT_BARS = _env_int("PULLBACK_TIMEOUT_BARS", 4)
 USE_EXTENSION_FILTER  = _env_bool("USE_EXTENSION_FILTER", True)
-MAX_EXTENSION_ATR     = _env_float("MAX_EXTENSION_ATR", 2.5)
+MAX_EXTENSION_ATR     = _env_float("MAX_EXTENSION_ATR", 2)
 
 # ---------------------- DAILY TRADE GUARANTEE (FORCED method settings) ----------------------
 FORCE_HOUR   = _env_int("FORCE_HOUR", 9)
 FORCE_MINUTE = _env_int("FORCE_MINUTE", 0)
-FORCE_REQUIRE_QUALITY_FILTERS = _env_bool("FORCE_REQUIRE_QUALITY_FILTERS", False)
-FORCE_HARD_HOUR   = _env_int("FORCE_HARD_HOUR", 10)
+FORCE_REQUIRE_QUALITY_FILTERS = _env_bool("FORCE_REQUIRE_QUALITY_FILTERS", True)
+FORCE_HARD_HOUR   = _env_int("FORCE_HARD_HOUR", 11)
 FORCE_HARD_MINUTE = _env_int("FORCE_HARD_MINUTE", 0)
 FORCE_SKIP_IF_NEVER_VALID = _env_bool("FORCE_SKIP_IF_NEVER_VALID", False)
 
-# ---------------------- FORCED TRADE CONFIRMATION (indicator v2.2) ----------------------
+# ---------------------- FORCED TRADE CONFIRMATION ----------------------
 FC_EMA_ALIGN    = _env_bool("FC_EMA_ALIGN", True)     # Fast EMA vs Slow EMA agrees with the direction
 FC_PRICE_SIDE   = _env_bool("FC_PRICE_SIDE", True)    # close on the correct side of the Fast EMA
-FC_HTF          = _env_bool("FC_HTF", True)           # HTF Supertrend agrees (only counts when USE_HTF)
+FC_HTF          = _env_bool("FC_HTF", True)           # HTF Supertrend (+ HTF EMA) agrees
 FC_ST_HOLD      = _env_bool("FC_ST_HOLD", True)       # Supertrend flip confirmed + agrees
-FC_CANDLE       = _env_bool("FC_CANDLE", False)        # confirmation candle (close beyond prev close)
-FC_PULLBACK     = _env_bool("FC_PULLBACK", False)     # price near Fast EMA (pullback OK)
-FC_MIN_SCORE    = _env_int("FC_MIN_SCORE", 0)         # min SMC score (0 = off)
-FC_MIN_CONFIRMS = max(1, min(7, _env_int("FC_MIN_CONFIRMS", 3)))   # how many enabled checks must pass
+FC_CANDLE       = _env_bool("FC_CANDLE", False)       # confirmation candle (close beyond prev close)
+FC_PULLBACK     = _env_bool("FC_PULLBACK", True)     # price near Fast EMA (pullback OK)
+FC_MIN_SCORE    = _env_int("FC_MIN_SCORE", 6)         # min SMC score (0 = off)
+FC_MIN_CONFIRMS = max(1, min(7, _env_int("FC_MIN_CONFIRMS", 7)))   # how many enabled checks must pass
+
+# ---------------------- FORCED TRADE QUALITY (indicator v3.1) ----------------------
+FQ_VOTE      = _env_bool("FQ_VOTE", True)        # majority-vote direction (9 votes)
+FQ_WAIT_PULL = _env_bool("FQ_WAIT_PULL", True)   # wait for pullback + confirmation candle inside the window
+FQ_PULL_ATR  = _env_float("FQ_PULL_ATR", 0.3)    # pullback: max distance from fast EMA (x ATR)
+FQ_STRUCT_SL = _env_bool("FQ_STRUCT_SL", True)   # forced SL beyond last swing (clamped to min/max SL)
+FQ_USE_RR    = _env_bool("FQ_USE_RR", True)      # smaller reward multiple for forced trades
+FQ_RR        = _env_float("FQ_RR", 1.4)
 
 # ---------------------- RISK MANAGEMENT ----------------------
 ATR_LEN    = _env_int("ATR_LEN", 12)
 SL_MULT    = _env_float("SL_MULT", 0)
 SL_MIN_PTS = _env_float("SL_MIN_PTS", 10)
 SL_MAX_PTS = _env_float("SL_MAX_PTS", 10)
-RR1 = _env_float("RR1", 2.0)
+RR1 = _env_float("RR1", 2.2)
 RR2 = _env_float("RR2", 2.0)
 LOCK_PTS   = _env_float("LOCK_PTS", 0)
 SPREAD_PTS = _env_float("SPREAD_PTS", 0)
@@ -195,7 +197,7 @@ if PNL_MODE not in ("ratchet", "tp1_only", "first_hit"):
     PNL_MODE = "tp1_only"
 
 MAX_LOSSES_PER_DAY = _env_int("MAX_LOSSES_PER_DAY", 2)   # 0 = unlimited
-COOLDOWN_BARS      = _env_int("COOLDOWN_BARS", 6)
+COOLDOWN_BARS      = _env_int("COOLDOWN_BARS", 8)
 
 LOT_SIZE      = _env_float("LOT_SIZE", 1)
 UNITS_PER_LOT = _env_float("UNITS_PER_LOT", 100)
@@ -336,8 +338,8 @@ def fetch_live_quote(headers):
 
 
 def fetch_candles_range(interval, start_date, end_date, session_headers=None):
-    """Paginated range fetch (see earlier revisions): halves the window when
-    Capital.com answers error.invalid.max.daterange."""
+    """Paginated range fetch: halves the window when Capital.com answers
+    error.invalid.max.daterange."""
     if interval in _RESAMPLE_FROM:
         base_interval, factor = _RESAMPLE_FROM[interval]
         base_df = fetch_candles_range(
@@ -501,6 +503,30 @@ def attach_htf_direction(df, htf_df):
     return out.reset_index(drop=True)
 
 
+def attach_htf_ema(df, htf_df):
+    """
+    Pine: close[1], ema[1], ema[2] on the HTF with lookahead_on = values of the
+    last CLOSED HTF candle. Same one-candle shift + backward as-of merge as
+    attach_htf_direction. htf_ema_dir: 1 = close above EMA, -1 = below, 0 = n/a.
+    """
+    e = ema(htf_df["close"], HTF_EMA_LEN)
+    h = pd.DataFrame({
+        "datetime": htf_df["datetime"] + pd.Timedelta(minutes=_INTERVAL_MINUTES.get(HTF_EMA_TIMEFRAME, 240)),
+        "_c": htf_df["close"].values,
+        "_e": e.values,
+        "_ep": e.shift(1).values,
+    })
+    out = pd.merge_asof(df.sort_values("datetime"), h.sort_values("datetime"),
+                        on="datetime", direction="backward")
+    up = out["_c"] > out["_e"]
+    dn = out["_c"] < out["_e"]
+    if EMA_SLOPE_REQ:
+        up = up & (out["_e"] > out["_ep"])
+        dn = dn & (out["_e"] < out["_ep"])
+    out["htf_ema_dir"] = np.where(up, 1, np.where(dn, -1, 0))
+    return out.drop(columns=["_c", "_e", "_ep"]).reset_index(drop=True)
+
+
 def trend_arrow(d):
     return "▲" if d == 1 else "▼" if d == -1 else "→"
 
@@ -547,9 +573,10 @@ def _ok(x):
 
 class SMCEngine:
     """
-    Bar-by-bar port of the indicator's SMC section. Call step(i) for every bar
-    in order. After an entry fires call reset_sweeps() (Pine sets
-    lastSweepLowBar/lastSweepHighBar := na when a trade opens).
+    Bar-by-bar port of the indicator's SMC section (v3: + pivot trend lines +
+    killzone points, score 0-7). Call step(i) for every bar in order. After an
+    entry fires call reset_sweeps() (Pine sets lastSweepLowBar/lastSweepHighBar
+    := na when a trade opens).
     """
 
     def __init__(self, df):
@@ -571,6 +598,13 @@ class SMCEngine:
         self.range_hi = pd.Series(self.h).rolling(PD_LEN).max().to_numpy()
         self.range_lo = pd.Series(self.l).rolling(PD_LEN).min().to_numpy()
 
+        # Killzones: London 02:00-05:00, New York 07:00-10:00 (New York time, DST-safe)
+        ny = (pd.to_datetime(df["datetime"])
+              .dt.tz_localize(FORCE_TIMEZONE, ambiguous="NaT", nonexistent="shift_forward")
+              .dt.tz_convert("America/New_York"))
+        m = (ny.dt.hour * 60 + ny.dt.minute).fillna(-1).to_numpy()
+        self.kz = ((m >= 120) & (m < 300)) | ((m >= 420) & (m < 600))
+
         nan = math.nan
         self.sw_h = nan; self.sw_l = nan
         self.sw_h_used = False; self.sw_l_used = False
@@ -583,6 +617,9 @@ class SMCEngine:
         self.last_bull_hi = nan; self.last_bull_lo = nan
         self.bull_top = nan; self.bull_bot = nan; self.bull_bar = -1
         self.bear_top = nan; self.bear_bot = nan; self.bear_bar = -1
+        # pivot trend-line points: (price, bar_index); 1 = older, 2 = newer
+        self.tlh1 = None; self.tlh2 = None
+        self.tll1 = None; self.tll2 = None
 
     def reset_sweeps(self):
         self.last_sweep_low_bar = None
@@ -593,13 +630,15 @@ class SMCEngine:
         L = SWING_LEN
         nan = math.nan
 
-        # swing pivots (confirmed L bars later)
+        # swing pivots (confirmed L bars later) + trend-line pivot memory
         if i >= 2 * L:
             ci = i - L
             if h[ci] == h[i - 2 * L:i + 1].max():
                 self.sw_h = h[ci]; self.sw_h_used = False
+                self.tlh1 = self.tlh2; self.tlh2 = (h[ci], ci)
             if l[ci] == l[i - 2 * L:i + 1].min():
                 self.sw_l = l[ci]; self.sw_l_used = False
+                self.tll1 = self.tll2; self.tll2 = (l[ci], ci)
 
         # BOS
         bos_up = _ok(self.sw_h) and (not self.sw_h_used) and c[i] > self.sw_h
@@ -608,6 +647,19 @@ class SMCEngine:
             self.struct_dir = 1; self.sw_h_used = True
         if bos_dn:
             self.struct_dir = -1; self.sw_l_used = True
+
+        # pivot trend lines: rising lows + price above support / falling highs + price below resistance
+        tl_up = False
+        tl_down = False
+        if USE_TL_SCORE:
+            if self.tll1 and self.tll2 and self.tll2[1] != self.tll1[1]:
+                slope = (self.tll2[0] - self.tll1[0]) / (self.tll2[1] - self.tll1[1])
+                proj = self.tll2[0] + slope * (i - self.tll2[1])
+                tl_up = bool(slope > 0 and c[i] > proj)
+            if self.tlh1 and self.tlh2 and self.tlh2[1] != self.tlh1[1]:
+                slope = (self.tlh2[0] - self.tlh1[0]) / (self.tlh2[1] - self.tlh1[1])
+                proj = self.tlh2[0] + slope * (i - self.tlh2[1])
+                tl_down = bool(slope < 0 and c[i] < proj)
 
         # liquidity sweeps
         sweep_low = _ok(self.sw_l) and l[i] < self.sw_l and c[i] > self.sw_l
@@ -661,9 +713,12 @@ class SMCEngine:
         fa = self.flow_avg[i]
         flow_bull = USE_FLOW and bool(fa > 0)
         flow_bear = USE_FLOW and bool(fa < 0)
+        kz_pt = int(USE_KZ_SCORE and bool(self.kz[i]))
 
-        score_long = int(self.struct_dir == 1) + int(recent_low) + int(in_bull_zone) + int(in_discount) + int(flow_bull)
-        score_short = int(self.struct_dir == -1) + int(recent_high) + int(in_bear_zone) + int(in_premium) + int(flow_bear)
+        score_long = (int(self.struct_dir == 1) + int(recent_low) + int(in_bull_zone) + int(in_discount)
+                      + int(flow_bull) + int(tl_up) + kz_pt)
+        score_short = (int(self.struct_dir == -1) + int(recent_high) + int(in_bear_zone) + int(in_premium)
+                       + int(flow_bear) + int(tl_down) + kz_pt)
 
         return {
             "score_long": score_long, "score_short": score_short,
@@ -672,6 +727,11 @@ class SMCEngine:
             # bar indexes of the last sweeps (used by the "SMC only after Forced" freshness check)
             "sweep_low_bar": self.last_sweep_low_bar, "sweep_high_bar": self.last_sweep_high_bar,
             "vol_spike": bool(self.vol_spike[i]), "struct_dir": self.struct_dir,
+            # v3 extras (forced-trade vote + structure SL)
+            "tl_up": tl_up, "tl_down": tl_down,
+            "flow_avg": float(fa) if _ok(fa) else 0.0,
+            "sw_h": self.sw_h, "sw_l": self.sw_l,
+            "killzone": bool(self.kz[i]),
         }
 
 
@@ -768,6 +828,8 @@ def _force_status_text(fc, state):
         return "Not yet due"
     if fc.get("all_ok"):
         return "Ready to fire"
+    if fc.get("quality_ok") and fc.get("confirm_ok") and not fc.get("timing_ok", True):
+        return "Waiting pullback + confirm candle"
     return f"Waiting confirm {fc.get('passed', 0)}/{fc.get('needed', 0)}"
 
 
@@ -811,10 +873,14 @@ def build_entry_message(entry, smc, bar_time, delay_sec, tag, htf_line):
     L.append(f"📊 Supertrend ({TIMEFRAME}): {_trend_emoji(entry['st_dir'])}")
     if htf_line:
         L.append(f"🔭 HTF ({HTF_TIMEFRAME}): {_trend_emoji(entry['htf_dir'])}")
-    L.append(f"🧠 SMC score  Long {smc['score_long']} | Short {smc['score_short']}")
+    if USE_HTF_EMA:
+        L.append(f"📐 HTF EMA ({HTF_EMA_TIMEFRAME} {HTF_EMA_LEN}): {_trend_emoji(entry.get('htf_ema_dir', 0))}")
+    L.append(f"🧠 SMC score (0-7)  Long {smc['score_long']} | Short {smc['score_short']}")
     fc = entry.get("force_confirm")
-    if entry["setup"] == "FORCED" and fc and fc.get("checks", 0) > 0:
-        L.append(f"✅ Forced confirm: {fc['passed']}/{fc['needed']} checks")
+    if entry["setup"] == "FORCED" and fc:
+        if fc.get("checks", 0) > 0:
+            L.append(f"✅ Forced confirm: {fc['passed']}/{fc['needed']} checks")
+        L.append(f"🗳 Forced vote: {fc.get('vote', 0):+d} (-9..+9)")
 
     # --- timing ---
     L.append(line)
@@ -854,6 +920,9 @@ def build_check_telegram_message(result, state):
     force_txt = _force_status_text(result.get("force"), state)
     if force_txt:
         lines.append(f"Forced trade: {force_txt}")
+        fc = result.get("force") or {}
+        if "vote" in fc:
+            lines.append(f"Forced vote: {fc['vote']:+d} → {trend_arrow(fc.get('direction', 0))}")
 
     pos = state.get("position")
     if pos:
@@ -951,9 +1020,9 @@ def settle_trade(state, pos, exit_price, result_label, bar_time):
     s["best_trade"] = pnl if s["best_trade"] is None else max(s["best_trade"], pnl)
     s["worst_trade"] = pnl if s["worst_trade"] is None else min(s["worst_trade"], pnl)
 
-    # Indicator v2.1+: a FORCED trade only unlocks today's SMC if it was ENTERED
-    # the same calendar day it closed (a forced trade carried past midnight must
-    # not unlock the new day's SMC).
+    # A FORCED trade only unlocks today's SMC if it was ENTERED the same
+    # calendar day it closed (a forced trade carried past midnight must not
+    # unlock the new day's SMC).
     if setup == "FORCED" and str(pos.get("entry_time", ""))[:10] == str(bar_time)[:10]:
         state["force_closed_today"] = True
         state["force_closed_bar_time"] = str(bar_time)
@@ -1090,7 +1159,7 @@ def roll_daily_guarantee_state(state, bar_dt):
         state["losses_today"] = 0
 
 
-def compute_force_confirmation(force_direction, ema_fast, ema_slow, close_, h_dir,
+def compute_force_confirmation(force_direction, ema_fast, ema_slow, close_, htf_bullish, htf_bearish,
                                st_dir, st_flip_confirmed, bull_confirm, bear_confirm,
                                pullback_ok, score_long, score_short):
     """
@@ -1110,9 +1179,9 @@ def compute_force_confirmation(force_direction, ema_fast, ema_slow, close_, h_di
     if FC_PRICE_SIDE:
         checks += 1
         passed += int(bool(close_ > ema_fast) if d_long else bool(close_ < ema_fast))
-    if FC_HTF:
+    if FC_HTF:   # HTF Supertrend AND HTF EMA (each only if enabled)
         checks += 1
-        passed += int((not USE_HTF) or h_dir == force_direction)
+        passed += int(bool(htf_bullish) if d_long else bool(htf_bearish))
     if FC_ST_HOLD:
         checks += 1
         passed += int(bool(st_flip_confirmed) and st_dir == force_direction)
@@ -1131,25 +1200,43 @@ def compute_force_confirmation(force_direction, ema_fast, ema_slow, close_, h_di
     return checks, passed, needed, confirm_ok
 
 
-def compute_force_entry(state, bar_dt, bar, smc, h_dir, extension_atr, risk_ok,
-                        st_flip_confirmed, bull_confirm, bear_confirm, pullback_ok):
+def compute_force_entry(state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_bearish,
+                        extension_atr, risk_ok, st_flip_confirmed, bull_confirm, bear_confirm,
+                        pullback_ok):
     """
     Returns (force_entry_now, force_direction, fc_info).
     fc_info is None when the forced method is disabled.
+    v3.1: majority-vote direction + wait for pullback/confirmation candle until
+    the hard cutoff.
     """
     if not ENABLE_FORCE:
         return False, 0, None
 
     st_dir = int(bar["st_dir"])
     ema_fast_last, ema_slow_last = bar["emaFast"], bar["emaSlow"]
+    close_ = bar["close"]
     rsi_val = bar["rsi"]
 
+    # old rule (also the fallback on a tied vote)
     if st_dir in (1, -1):
-        force_direction = st_dir
+        dir_old = st_dir
     elif h_dir in (1, -1):
-        force_direction = h_dir
+        dir_old = h_dir
     else:
-        force_direction = 1 if ema_fast_last >= ema_slow_last else -1
+        dir_old = 1 if ema_fast_last >= ema_slow_last else -1
+
+    # v3.1 majority vote of 9 votes (range -9..+9)
+    fa = smc.get("flow_avg", 0.0)
+    vote = (st_dir + h_dir + e_dir
+            + (1 if ema_fast_last > ema_slow_last else -1)
+            + (1 if close_ > ema_fast_last else -1)
+            + (1 if fa > 0 else -1 if fa < 0 else 0)
+            + int(smc["struct_dir"])
+            + int(bool(smc.get("tl_up"))) - int(bool(smc.get("tl_down"))))
+    if FQ_VOTE:
+        force_direction = 1 if vote > 0 else -1 if vote < 0 else dir_old
+    else:
+        force_direction = dir_old
 
     mins = bar_dt.hour * 60 + bar_dt.minute
     is_past_force_time = mins >= (FORCE_HOUR * 60 + FORCE_MINUTE)
@@ -1159,13 +1246,21 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, extension_atr, risk_ok,
     force_extension_ok = (not USE_EXTENSION_FILTER) or extension_atr <= MAX_EXTENSION_ATR
     force_quality_ok = (not FORCE_REQUIRE_QUALITY_FILTERS) or (force_rsi_ok and force_extension_ok)
 
-    # --- confirmation layer (indicator v2.2) ---
+    # --- confirmation layer ---
     checks, passed, needed, confirm_ok = compute_force_confirmation(
-        force_direction, ema_fast_last, ema_slow_last, bar["close"], h_dir,
+        force_direction, ema_fast_last, ema_slow_last, close_, htf_bullish, htf_bearish,
         st_dir, st_flip_confirmed, bull_confirm, bear_confirm,
         pullback_ok, smc["score_long"], smc["score_short"],
     )
-    force_all_ok = bool(force_quality_ok and confirm_ok)
+
+    # --- v3.1 timing: inside the window wait for a pullback near the fast EMA
+    # AND a confirmation candle in the trade direction. At/after the hard
+    # cutoff this is always true, so it never causes a skipped day.
+    near_ema = extension_atr <= FQ_PULL_ATR
+    dir_candle = bull_confirm if force_direction == 1 else bear_confirm
+    timing_ok = (not FQ_WAIT_PULL) or is_past_hard_time or (near_ema and bool(dir_candle))
+
+    force_all_ok = bool(force_quality_ok and confirm_ok and timing_ok)
 
     if (is_past_hard_time and not force_all_ok
             and FORCE_SKIP_IF_NEVER_VALID and not state["traded_today"]):
@@ -1186,10 +1281,10 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, extension_atr, risk_ok,
     )
 
     fc_info = {
-        "direction": int(force_direction),
+        "direction": int(force_direction), "vote": int(vote),
         "checks": int(checks), "passed": int(passed), "needed": int(needed),
         "quality_ok": bool(force_quality_ok), "confirm_ok": bool(confirm_ok),
-        "all_ok": force_all_ok,
+        "timing_ok": bool(timing_ok), "all_ok": force_all_ok,
         "past_force_time": bool(is_past_force_time),
         "past_hard_time": bool(is_past_hard_time),
     }
@@ -1268,10 +1363,15 @@ def roll_pullback_state(state, df, i, bar_time, st_bullish, st_bearish, htf_bull
 
 
 # ---------------------- TAKE-PROFIT DISTANCES / LIVE ENTRY ----------------------
-def _tp_dists(risk):
-    """(tp1_distance, tp2_distance) in price points."""
-    tp1_d = TP1_PTS if TP1_PTS > 0 else risk * RR1
-    tp2_d = max(risk * RR2, tp1_d)
+def _tp_dists(risk, forced=False):
+    """(tp1_distance, tp2_distance) in price points.
+    v3.1: forced trades use their own (smaller) reward multiple FQ_RR."""
+    if forced and FQ_USE_RR:
+        tp1_d = risk * FQ_RR
+        tp2_d = risk * max(FQ_RR, RR2)
+    else:
+        tp1_d = TP1_PTS if TP1_PTS > 0 else risk * RR1
+        tp2_d = max(risk * RR2, tp1_d)
     return float(tp1_d), float(tp2_d)
 
 
@@ -1294,10 +1394,10 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     """
     Evaluate bar i (a CLOSED bar) the way the indicator does. The caller must
     only call this when flat. Returns (entry_dict_or_None, info_dict).
-    df needs: emaFast, emaSlow, rsi, atr, st_dir, bars_since_flip, htf_st_dir.
+    df needs: emaFast, emaSlow, rsi, atr, st_dir, bars_since_flip, htf_st_dir, htf_ema_dir.
     Each method (TREND / SMC / FORCED) is gated by its ENABLE_* switch.
     SMC is additionally gated by the "SMC only after Forced closes" lock.
-    FORCED additionally needs its confirmation checks (FC_*).
+    FORCED additionally needs its confirmation checks (FC_*) and v3.1 timing.
     """
     bar = df.iloc[i]
     prev = df.iloc[i - 1]
@@ -1327,9 +1427,11 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     st_bearish = bar["st_dir"] == -1
     st_flip_confirmed = bar["bars_since_flip"] >= ST_CONFIRM_BARS
 
+    # combined higher-timeframe bias: HTF Supertrend AND HTF EMA (each optional)
     h_dir = int(bar["htf_st_dir"])
-    htf_bullish = (not USE_HTF) or h_dir == 1
-    htf_bearish = (not USE_HTF) or h_dir == -1
+    e_dir = int(bar["htf_ema_dir"]) if "htf_ema_dir" in bar.index else 0
+    htf_bullish = ((not USE_HTF) or h_dir == 1) and ((not USE_HTF_EMA) or e_dir == 1)
+    htf_bearish = ((not USE_HTF) or h_dir == -1) and ((not USE_HTF_EMA) or e_dir == -1)
 
     extension_atr = (abs(close_ - bar["emaFast"]) / bar["atr"]) if bar["atr"] > 0 else 0.0
     extension_ok = (not USE_EXTENSION_FILTER) or extension_atr <= MAX_EXTENSION_ATR
@@ -1361,7 +1463,7 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     # FORCED method (returns False when ENABLE_FORCE is off). Evaluated BEFORE the
     # SMC block because it can set force_skipped_today, which unlocks SMC.
     force_entry_now, force_direction, fc_info = compute_force_entry(
-        state, bar_dt, bar, smc, h_dir, extension_atr, risk_ok,
+        state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_bearish, extension_atr, risk_ok,
         st_flip_confirmed, bull_confirm, bear_confirm, pullback_ok,
     )
     force_long = force_entry_now and force_direction == 1
@@ -1395,6 +1497,7 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     info["extension_atr"] = round(float(extension_atr), 3)
     info["extension_ok"] = bool(extension_ok)
     info["htf_dir"] = h_dir
+    info["htf_ema_dir"] = e_dir
     info["st_dir"] = int(bar["st_dir"])
     info["smc_unlocked"] = bool(smc_unlocked)
     info["force_confirm"] = fc_info
@@ -1412,15 +1515,19 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
         is_forced = force_long and not long_cond and not smc_long
         if is_smc and USE_STRUCTURE_SL and _ok(smc["sweep_low_px"]):
             sl_dist = min(max(close_ - smc["sweep_low_px"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+        if is_forced and FQ_STRUCT_SL and _ok(smc["sw_l"]):
+            sl_dist = min(max(close_ - smc["sw_l"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
         side, sgn = "BUY", 1
     else:
         is_smc = smc_short and not short_cond
         is_forced = force_short and not short_cond and not smc_short
         if is_smc and USE_STRUCTURE_SL and _ok(smc["sweep_high_px"]):
             sl_dist = min(max(smc["sweep_high_px"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+        if is_forced and FQ_STRUCT_SL and _ok(smc["sw_h"]):
+            sl_dist = min(max(smc["sw_h"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
         side, sgn = "SELL", -1
 
-    tp1_dist, tp2_dist = _tp_dists(sl_dist)
+    tp1_dist, tp2_dist = _tp_dists(sl_dist, forced=is_forced)
     sl = entry - sgn * sl_dist
     tp1 = entry + sgn * tp1_dist
     tp2 = entry + sgn * tp2_dist
@@ -1432,7 +1539,7 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
         "sl_dist": float(sl_dist), "tp1_dist": float(tp1_dist), "tp2_dist": float(tp2_dist),
         "forced": setup == "FORCED", "smc": setup == "SMC",
         "pullback": USE_PULLBACK_ENTRY and setup == "TREND",
-        "htf_dir": h_dir, "st_dir": int(bar["st_dir"]),
+        "htf_dir": h_dir, "htf_ema_dir": e_dir, "st_dir": int(bar["st_dir"]),
         "force_confirm": fc_info,
     }
     return entry_dict, info
@@ -1472,6 +1579,11 @@ def run_signal_backtest(target_count=120, initial_days=30, max_days=730):
             df = attach_htf_direction(df, htf_df)
         else:
             df["htf_st_dir"] = 0
+        if USE_HTF_EMA:
+            ema_df = fetch_candles_range(HTF_EMA_TIMEFRAME, fetch_start, end_date, session_headers=headers)
+            df = attach_htf_ema(df, ema_df)
+        else:
+            df["htf_ema_dir"] = 0
 
         cutoff = end_date - pd.Timedelta(days=days)
         cutoff_matches = df.index[df["datetime"] >= cutoff]
@@ -1629,6 +1741,11 @@ def _check_impl():
                 sig_df = attach_htf_direction(sig_df, htf_df)
             else:
                 sig_df["htf_st_dir"] = 0
+            if USE_HTF_EMA:
+                ema_df = fetch_candles(HTF_EMA_TIMEFRAME, outputsize=500, session_headers=headers)
+                sig_df = attach_htf_ema(sig_df, ema_df)
+            else:
+                sig_df["htf_ema_dir"] = 0
 
             # Replay the SMC engine over the fetched window. Entries wipe the
             # sweep memory, so re-apply those wipes at the stored entry times.
@@ -1654,7 +1771,9 @@ def _check_impl():
             }
             result["smc"] = {"score_long": smc["score_long"], "score_short": smc["score_short"],
                              "structure": smc["struct_dir"],
-                             "unlocked": info.get("smc_unlocked")}
+                             "unlocked": info.get("smc_unlocked"),
+                             "killzone": smc.get("killzone")}
+            result["htf_ema_dir"] = info.get("htf_ema_dir")
             result["force"] = info.get("force_confirm")
 
             if entry:
@@ -1760,6 +1879,10 @@ def stats():
             "hard_cutoff_hour": FORCE_HARD_HOUR, "hard_cutoff_minute": FORCE_HARD_MINUTE,
             "skip_if_never_valid": FORCE_SKIP_IF_NEVER_VALID,
             "confirmation": _force_confirmation_config(),
+            "quality_v31": {
+                "vote": FQ_VOTE, "wait_pullback": FQ_WAIT_PULL, "pullback_atr": FQ_PULL_ATR,
+                "structure_sl": FQ_STRUCT_SL, "use_rr": FQ_USE_RR, "rr": FQ_RR,
+            },
         },
         "risk_guard": {
             "losses_today": state.get("losses_today", 0),
@@ -1866,7 +1989,7 @@ def capital_status():
 def health():
     return jsonify({
         "status": "ok",
-        "synced_with": "Gold Signal Terminal v2.2 (Trend + SMC + Flow Proxy)",
+        "synced_with": "Gold Signal Terminal v3.1 (Trend + SMC + Flow Proxy + HTF EMA + Forced v3.1)",
         "data_provider": "Capital.com",
         "capital_configured": bool(CAPITAL_API_KEY and CAPITAL_IDENTIFIER and CAPITAL_PASSWORD),
         "capital_base_url": CAPITAL_BASE_URL,
@@ -1880,12 +2003,14 @@ def health():
         "ema": f"{FAST_LEN}/{SLOW_LEN}",
         "use_htf": USE_HTF,
         "htf": f"{HTF_TIMEFRAME} ATR {HTF_ATR_PERIOD} / factor {HTF_FACTOR}" if USE_HTF else None,
+        "htf_ema": f"{HTF_EMA_TIMEFRAME} EMA {HTF_EMA_LEN}" if USE_HTF_EMA else None,
         "st_confirm_bars": ST_CONFIRM_BARS,
         "smc": {
             "gate": USE_SMC_GATE, "gate_min_score": GATE_MIN_SCORE,
             "trigger": ENABLE_SMC, "trigger_min_score": TRIG_MIN_SCORE,
             "swing_len": SWING_LEN, "sweep_lookback": SWEEP_LOOKBACK,
             "structure_sl": USE_STRUCTURE_SL, "flow_proxy": USE_FLOW,
+            "score_max": 7, "trendline_point": USE_TL_SCORE, "killzone_point": USE_KZ_SCORE,
         },
         "use_pullback_entry": USE_PULLBACK_ENTRY,
         "pullback_max_atr": PULLBACK_MAX_ATR,
@@ -1903,6 +2028,8 @@ def health():
         "force_require_quality_filters": FORCE_REQUIRE_QUALITY_FILTERS,
         "force_skip_if_never_valid": FORCE_SKIP_IF_NEVER_VALID,
         "force_confirmation": _force_confirmation_config(),
+        "force_quality_v31": {"vote": FQ_VOTE, "wait_pullback": FQ_WAIT_PULL, "pullback_atr": FQ_PULL_ATR,
+                              "structure_sl": FQ_STRUCT_SL, "use_rr": FQ_USE_RR, "rr": FQ_RR},
         "disable_weekend_signals": DISABLE_WEEKEND_SIGNALS,
         "trading_hours": f"{TRADING_START_HOUR:02d}:{TRADING_START_MINUTE:02d}-{TRADING_END_HOUR:02d}:{TRADING_END_MINUTE:02d}" if USE_TRADING_HOURS else None,
         "selected_days": [name for name, flag in _DAY_LABEL_FLAGS if flag] if USE_DAY_FILTER else None,
@@ -2087,7 +2214,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="mark">Au</div>
       <div>
         <h1>XAUUSD Signal Desk</h1>
-        <div class="sub">Trend + SMC + Flow proxy engine</div>
+        <div class="sub">Trend + SMC + Flow proxy + HTF EMA engine</div>
       </div>
     </div>
     <div class="live-pill"><span class="dot"></span> engine online</div>
@@ -2273,7 +2400,7 @@ function renderCheck(data){
         <div class="stat-box"><div class="k">Stop Loss</div><div class="v neg">${fmtPrice(data.sl)}</div></div>
         <div class="stat-box"><div class="k">TP1 / TP2</div><div class="v pos" style="font-size:12.5px">${fmtPrice(data.tp1)} · ${fmtPrice(data.tp2)}</div></div>
       </div>
-      ${data.forced ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">⚡ Opened by the Daily Trade Guarantee fallback (after its confirmation checks), not the organic signal stack.</p>` : ''}
+      ${data.forced ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">⚡ Opened by the Daily Trade Guarantee fallback (vote direction, confirmation checks + pullback timing), not the organic signal stack.</p>` : ''}
       ${data.smc_entry ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">◆ Standalone SMC setup: liquidity sweep + confirmation candle.</p>` : ''}
       ${data.pullback ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">↩ Opened after a pullback confirmation, not on the initial cross bar.</p>` : ''}
     `;
@@ -2286,7 +2413,13 @@ function renderCheck(data){
   }
   let smcBlock = '';
   if(data.smc){
-    smcBlock = `<div class="kv"><span class="k">SMC score L / S</span><span class="v">${data.smc.score_long} / ${data.smc.score_short}</span></div>`;
+    smcBlock = `<div class="kv"><span class="k">SMC score L / S (0-7)</span><span class="v">${data.smc.score_long} / ${data.smc.score_short}</span></div>`;
+    if(data.smc.killzone !== undefined && data.smc.killzone !== null){
+      smcBlock += `<div class="kv"><span class="k">Killzone (London / NY)</span><span class="v">${data.smc.killzone ? 'Inside' : '—'}</span></div>`;
+    }
+    if(data.htf_ema_dir !== undefined && data.htf_ema_dir !== null){
+      smcBlock += `<div class="kv"><span class="k">HTF EMA trend</span><span class="v">${data.htf_ema_dir === 1 ? '▲' : data.htf_ema_dir === -1 ? '▼' : '→'}</span></div>`;
+    }
     if(data.smc_after_force && data.trade_methods && data.trade_methods.forced && data.smc.unlocked !== undefined && data.smc.unlocked !== null){
       smcBlock += `<div class="kv"><span class="k">SMC lock (after Forced)</span><span class="v">${data.smc.unlocked ? 'UNLOCKED' : 'Locked (waiting on Forced)'}</span></div>`;
     }
@@ -2297,8 +2430,10 @@ function renderCheck(data){
     const f = data.force;
     forceBlock = `
       <div class="kv"><span class="k">Forced trade</span><span class="v">${esc(data.force_status || '—')}</span></div>
+      <div class="kv"><span class="k">Forced vote (-9..+9)</span><span class="v">${f.vote > 0 ? '+' : ''}${f.vote} ${f.direction === 1 ? '▲' : f.direction === -1 ? '▼' : '→'}</span></div>
       <div class="kv"><span class="k">Forced confirm (passed / needed)</span><span class="v">${f.passed} / ${f.needed} of ${f.checks} checks</span></div>
       <div class="kv"><span class="k">Forced quality (RSI + extension)</span><span class="v">${f.quality_ok ? 'OK' : 'Blocked'}</span></div>
+      <div class="kv"><span class="k">Forced timing (pullback + candle)</span><span class="v">${f.timing_ok ? 'OK' : 'Waiting'}</span></div>
     `;
   }
 

@@ -181,13 +181,13 @@ SL_MULT    = _env_float("SL_MULT", 0)
 SL_MIN_PTS = _env_float("SL_MIN_PTS", 10)
 SL_MAX_PTS = _env_float("SL_MAX_PTS", 10)
 RR1 = _env_float("RR1", 2.3)
-RR2 = _env_float("RR2", 2.0)
+RR2 = _env_float("RR2", 2.3)
 LOCK_PTS   = _env_float("LOCK_PTS", 0)
 SPREAD_PTS = _env_float("SPREAD_PTS", 0)
 
 # Fixed take-profit distance (price points). The whole trade closes here when
 # PNL_MODE = "tp1_only". 0 = use SL distance x RR1 instead.
-TP1_PTS = _env_float("TP1_PTS", 20)
+TP1_PTS = _env_float("TP1_PTS", 23)
 
 # "tp1_only"  = full size closes at TP1   (DEFAULT - TP1 = TP1_PTS points)
 # "ratchet"   = lock SL after TP1, close whole trade at TP2

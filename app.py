@@ -14,22 +14,26 @@ from ea_control import register_ea_control
 inject_ea_ui = register_ea_control(app)
 
 # =====================================================================
-#  SYNCED WITH "Gold Signal Terminal v3.0/v3.1 — Trend + SMC + Flow + HTF EMA"
+#  SYNCED WITH "Gold Signal Terminal v4.0 — Trend + SMC/ICT + Flow + HTF EMA
+#                                         + Market-Structure Breakout"
 #
-#  v3.1 changes (bot):
-#   - HTF EMA trend line filter (HTF_EMA_TIMEFRAME / HTF_EMA_LEN), non-repainting,
-#     combined (AND) with the HTF Supertrend filter.
-#   - SMC score is now 0-7: +1 pivot trend line respected, +1 London/NY killzone
-#     (New York time, DST-safe).
-#   - FORCED trade v3.1: majority-vote direction (9 votes), waits for a pullback
-#     + confirmation candle inside the window (fires anyway at the hard cutoff),
-#     SL beyond the last swing, separate smaller reward multiple (FQ_RR).
-#   - Defaults aligned with the indicator.
+#  v4.0 changes (bot):
+#   - Long-horizon market structure (MS_SWING pivots, BOS / CHoCH) ported
+#     from the indicator (AlgoAlpha logic).
+#   - SMC score is now 0-8: +1 when the market-structure direction agrees.
+#   - FORCED vote now has all 9 votes (market-structure direction added).
+#   - NEW trade type "BREAKOUT": enters on the BOS/CHoCH bar (or within
+#     BK_VALID_BARS), needs HTF agreement + RSI + BK_MIN_SCORE, SL beyond
+#     the broken level (clamped to Min/Max SL), normal TP1/TP2.
+#   - Breakout can share the "only after Forced trade closes" lock.
+#   - FORCED trade: optional fixed SL (FQ_FIXED_SL / FQ_SL_PTS), like the indicator.
+#   - Breakout W/N stats, Telegram + dashboard support.
+#   - ALL defaults re-aligned with the indicator inputs (RSI 80/40, HTF 2h,
+#     gate score 3, FVG 1.5 ATR, TP = SL x RR instead of a fixed 23 pts, ...).
 #   - NOT ported: optional lower-timeframe volume delta (indicator default OFF);
 #     the bot keeps the tick-volume proxy.
 #
-#  v2.3: forced-trade confirmation layer (FC_*). v2.2: tp1_only, live entry,
-#  AUTO_CHECK scheduler. Run gunicorn with ONE worker.
+#  Run gunicorn with ONE worker.
 # =====================================================================
 
 
@@ -62,20 +66,23 @@ TIMEFRAME          = os.environ.get("TIMEFRAME", "5min")
 FORCE_TIMEZONE = os.environ.get("FORCE_TIMEZONE", "Asia/Phnom_Penh")
 
 # ---------------------- TRADE METHODS (ON/OFF) ----------------------
-ENABLE_TREND = _env_bool("ENABLE_TREND", True)
-ENABLE_SMC   = _env_bool("ENABLE_SMC",   _env_bool("USE_SMC_TRIGGER", True))
-ENABLE_FORCE = _env_bool("ENABLE_FORCE", _env_bool("GUARANTEE_DAILY_TRADE", True))
+ENABLE_TREND    = _env_bool("ENABLE_TREND", True)
+ENABLE_SMC      = _env_bool("ENABLE_SMC",   _env_bool("USE_SMC_TRIGGER", True))
+ENABLE_BREAKOUT = _env_bool("ENABLE_BREAKOUT", True)
+ENABLE_FORCE    = _env_bool("ENABLE_FORCE", _env_bool("GUARANTEE_DAILY_TRADE", True))
 # SMC only after the forced trade of the day has closed
 SMC_AFTER_FORCE = _env_bool("SMC_AFTER_FORCE", True)
+# Breakout uses the same lock (indicator: "BREAKOUT Also Waits For Forced Trade To Close")
+BK_AFTER_FORCE  = _env_bool("BK_AFTER_FORCE", True)
 
 # ---------------------- SESSION FILTERS ----------------------
 DISABLE_WEEKEND_SIGNALS = _env_bool("DISABLE_WEEKEND_SIGNALS", True)
 
 USE_TRADING_HOURS    = _env_bool("USE_TRADING_HOURS", True)
 TRADING_START_HOUR   = _env_int("TRADING_START_HOUR", 7)
-TRADING_START_MINUTE = _env_int("TRADING_START_MINUTE", 00)
+TRADING_START_MINUTE = _env_int("TRADING_START_MINUTE", 0)
 TRADING_END_HOUR     = _env_int("TRADING_END_HOUR", 23)
-TRADING_END_MINUTE   = _env_int("TRADING_END_MINUTE", 00)
+TRADING_END_MINUTE   = _env_int("TRADING_END_MINUTE", 0)
 
 USE_DAY_FILTER = _env_bool("USE_DAY_FILTER", True)
 TRADE_MON = _env_bool("TRADE_MON", False)
@@ -103,7 +110,7 @@ MONTH_END_PAUSE_DAYS  = _env_int("MONTH_END_PAUSE_DAYS", 1)
 FAST_LEN = _env_int("FAST_LEN", 30)
 SLOW_LEN = _env_int("SLOW_LEN", 60)
 USE_RSI  = _env_bool("USE_RSI", True)
-RSI_LEN  = _env_int("RSI_LEN", 25)
+RSI_LEN  = _env_int("RSI_LEN", 30)
 RSI_OB   = _env_int("RSI_OB", 70)
 RSI_OS   = _env_int("RSI_OS", 30)
 
@@ -116,11 +123,20 @@ HTF_TIMEFRAME  = os.environ.get("HTF_TIMEFRAME", "1h")
 HTF_ATR_PERIOD = _env_int("HTF_ATR_PERIOD", 4)
 HTF_FACTOR     = _env_float("HTF_FACTOR", 8)
 
-# ---------------------- HTF EMA TREND LINE (v3) ----------------------
+# ---------------------- HTF EMA TREND LINE ----------------------
 USE_HTF_EMA       = _env_bool("USE_HTF_EMA", True)
 HTF_EMA_TIMEFRAME = os.environ.get("HTF_EMA_TIMEFRAME", "4h")
 HTF_EMA_LEN       = _env_int("HTF_EMA_LEN", 50)
 EMA_SLOPE_REQ     = _env_bool("EMA_SLOPE_REQ", False)
+
+# ---------------------- MARKET STRUCTURE BREAKOUT (v4) ----------------------
+MS_SWING      = _env_int("MS_SWING", 25)                       # pivot bars left/right
+_ms_conf      = os.environ.get("MS_CONF_TYPE", "Wicks").strip().lower()
+MS_USE_WICKS  = _ms_conf in ("wicks", "wick")                  # "Candle Close" (default) or "Wicks"
+USE_MS_SCORE  = _env_bool("USE_MS_SCORE", True)                # +1 SMC score when structure agrees
+BK_ONLY_CHOCH = _env_bool("BK_ONLY_CHOCH", False)              # breakout trades: only CHoCH breaks
+BK_VALID_BARS = _env_int("BK_VALID_BARS", 1)                   # breakout stays valid N bars (0 = signal bar only)
+BK_MIN_SCORE  = _env_int("BK_MIN_SCORE", 2)                    # min SMC score (0-8) for a breakout trade
 
 # ---------------------- SMC ----------------------
 USE_SMC_GATE      = _env_bool("USE_SMC_GATE", True)
@@ -128,7 +144,7 @@ GATE_MIN_SCORE    = _env_int("GATE_MIN_SCORE", 2)
 TRIG_MIN_SCORE    = _env_int("TRIG_MIN_SCORE", 2)
 SWING_LEN         = _env_int("SWING_LEN", 4)
 SWEEP_LOOKBACK    = _env_int("SWEEP_LOOKBACK", 4)
-FVG_MIN_ATR       = _env_float("FVG_MIN_ATR", 0.6)
+FVG_MIN_ATR       = _env_float("FVG_MIN_ATR", 0.3)
 ZONE_MAX_AGE      = _env_int("ZONE_MAX_AGE", 35)
 PD_LEN            = _env_int("PD_LEN", 40)
 USE_STRUCTURE_SL  = _env_bool("USE_STRUCTURE_SL", True)
@@ -138,9 +154,9 @@ USE_TL_SCORE      = _env_bool("USE_TL_SCORE", True)    # +1 score: pivot trend l
 USE_KZ_SCORE      = _env_bool("USE_KZ_SCORE", True)    # +1 score: London/NY killzone (NY time)
 
 USE_FLOW          = _env_bool("USE_FLOW", True)
-FLOW_LEN          = _env_int("FLOW_LEN", 20)
+FLOW_LEN          = _env_int("FLOW_LEN", 15)
 REQUIRE_VOL_SPIKE = _env_bool("REQUIRE_VOL_SPIKE", True)
-VOL_MULT          = _env_float("VOL_MULT", 1.4)
+VOL_MULT          = _env_float("VOL_MULT", 1.5)
 
 # ---------------------- ENTRY TIMING ----------------------
 USE_PULLBACK_ENTRY    = _env_bool("USE_PULLBACK_ENTRY", True)
@@ -153,7 +169,7 @@ MAX_EXTENSION_ATR     = _env_float("MAX_EXTENSION_ATR", 2)
 FORCE_HOUR   = _env_int("FORCE_HOUR", 9)
 FORCE_MINUTE = _env_int("FORCE_MINUTE", 0)
 FORCE_REQUIRE_QUALITY_FILTERS = _env_bool("FORCE_REQUIRE_QUALITY_FILTERS", True)
-FORCE_HARD_HOUR   = _env_int("FORCE_HARD_HOUR", 11)
+FORCE_HARD_HOUR   = _env_int("FORCE_HARD_HOUR", 10)
 FORCE_HARD_MINUTE = _env_int("FORCE_HARD_MINUTE", 0)
 FORCE_SKIP_IF_NEVER_VALID = _env_bool("FORCE_SKIP_IF_NEVER_VALID", False)
 
@@ -163,15 +179,17 @@ FC_PRICE_SIDE   = _env_bool("FC_PRICE_SIDE", True)    # close on the correct sid
 FC_HTF          = _env_bool("FC_HTF", True)           # HTF Supertrend (+ HTF EMA) agrees
 FC_ST_HOLD      = _env_bool("FC_ST_HOLD", True)       # Supertrend flip confirmed + agrees
 FC_CANDLE       = _env_bool("FC_CANDLE", False)       # confirmation candle (close beyond prev close)
-FC_PULLBACK     = _env_bool("FC_PULLBACK", True)     # price near Fast EMA (pullback OK)
-FC_MIN_SCORE    = _env_int("FC_MIN_SCORE", 6)         # min SMC score (0 = off)
+FC_PULLBACK     = _env_bool("FC_PULLBACK", False)     # price near Fast EMA (pullback OK)
+FC_MIN_SCORE    = _env_int("FC_MIN_SCORE", 5)         # min SMC score (0 = off)
 FC_MIN_CONFIRMS = max(1, min(7, _env_int("FC_MIN_CONFIRMS", 7)))   # how many enabled checks must pass
 
-# ---------------------- FORCED TRADE QUALITY (indicator v3.1) ----------------------
+# ---------------------- FORCED TRADE QUALITY ----------------------
 FQ_VOTE      = _env_bool("FQ_VOTE", True)        # majority-vote direction (9 votes)
 FQ_WAIT_PULL = _env_bool("FQ_WAIT_PULL", True)   # wait for pullback + confirmation candle inside the window
-FQ_PULL_ATR  = _env_float("FQ_PULL_ATR", 0.3)    # pullback: max distance from fast EMA (x ATR)
-FQ_STRUCT_SL = _env_bool("FQ_STRUCT_SL", True)   # forced SL beyond last swing (clamped to min/max SL)
+FQ_PULL_ATR  = _env_float("FQ_PULL_ATR", 1.0)    # pullback: max distance from fast EMA (x ATR)
+FQ_STRUCT_SL = _env_bool("FQ_STRUCT_SL", True)   # forced SL beyond last swing (ignored while FQ_FIXED_SL is on)
+FQ_FIXED_SL  = _env_bool("FQ_FIXED_SL", True)    # forced SL = fixed points (overrides swing SL and Min/Max clamp)
+FQ_SL_PTS    = _env_float("FQ_SL_PTS", 10)        # forced SL distance (points)
 FQ_USE_RR    = _env_bool("FQ_USE_RR", True)      # smaller reward multiple for forced trades
 FQ_RR        = _env_float("FQ_RR", 1.4)
 
@@ -180,16 +198,16 @@ ATR_LEN    = _env_int("ATR_LEN", 12)
 SL_MULT    = _env_float("SL_MULT", 0)
 SL_MIN_PTS = _env_float("SL_MIN_PTS", 10)
 SL_MAX_PTS = _env_float("SL_MAX_PTS", 10)
-RR1 = _env_float("RR1", 2.3)
-RR2 = _env_float("RR2", 2.3)
+RR1 = _env_float("RR1", 2.2)
+RR2 = _env_float("RR2", 2.0)
 LOCK_PTS   = _env_float("LOCK_PTS", 0)
 SPREAD_PTS = _env_float("SPREAD_PTS", 0)
 
-# Fixed take-profit distance (price points). The whole trade closes here when
-# PNL_MODE = "tp1_only". 0 = use SL distance x RR1 instead.
-TP1_PTS = _env_float("TP1_PTS", 23)
+# Optional fixed take-profit distance (price points) for NON-forced trades.
+# 0 (default, same as the indicator) = use SL distance x RR1 / RR2.
+TP1_PTS = _env_float("TP1_PTS", 2.2)
 
-# "tp1_only"  = full size closes at TP1   (DEFAULT - TP1 = TP1_PTS points)
+# "tp1_only"  = full size closes at TP1   (DEFAULT, indicator: "Full Size @ TP1 Only")
 # "ratchet"   = lock SL after TP1, close whole trade at TP2
 # "first_hit" = full size closes at whichever TP is hit first
 PNL_MODE = os.environ.get("PNL_MODE", "tp1_only").strip().lower()
@@ -204,7 +222,7 @@ UNITS_PER_LOT = _env_float("UNITS_PER_LOT", 100)
 
 # ---------------------- ENTRY PRICE / ALERT TIMING ----------------------
 # "live"         = current ask (BUY) / bid (SELL) when the alert is sent
-# "signal_close" = close of the signal candle (old behaviour)
+# "signal_close" = close of the signal candle (indicator behaviour)
 ENTRY_MODE = os.environ.get("ENTRY_MODE", "live").strip().lower()
 if ENTRY_MODE not in ("live", "signal_close"):
     ENTRY_MODE = "live"
@@ -566,17 +584,18 @@ def is_new_entries_blocked(bar_dt):
     return weekend, outside_hours, day_blocked, month_blocked, (weekend or outside_hours or day_blocked or month_blocked)
 
 
-# ---------------------- SMC ENGINE (port of the Pine SMC block) ----------------------
+# ---------------------- SMC ENGINE (port of the Pine SMC + market-structure block) ----------------------
 def _ok(x):
-    return x == x  # not NaN
+    return x is not None and x == x  # not None / not NaN
 
 
 class SMCEngine:
     """
-    Bar-by-bar port of the indicator's SMC section (v3: + pivot trend lines +
-    killzone points, score 0-7). Call step(i) for every bar in order. After an
-    entry fires call reset_sweeps() (Pine sets lastSweepLowBar/lastSweepHighBar
-    := na when a trade opens).
+    Bar-by-bar port of the indicator's SMC section (pivot trend lines, killzone
+    points) PLUS the v4 long-horizon market structure (BOS / CHoCH breakouts).
+    SMC score is 0-8. Call step(i) for every bar in order. After an entry
+    fires call reset_sweeps() (Pine sets lastSweepLowBar / lastSweepHighBar /
+    lastBkLongBar / lastBkShortBar := na when a trade opens).
     """
 
     def __init__(self, df):
@@ -621,9 +640,20 @@ class SMCEngine:
         self.tlh1 = None; self.tlh2 = None
         self.tll1 = None; self.tll2 = None
 
+        # v4: long-horizon market structure + breakout memory
+        self.ms_prev_high = nan; self.ms_prev_low = nan
+        self.ms_high_active = False; self.ms_low_active = False
+        self.ms_dir = 0
+        self.last_bk_long_bar = None; self.last_bk_short_bar = None
+        self.bk_long_lvl = nan; self.bk_short_lvl = nan
+        self.bk_long_choch = False; self.bk_short_choch = False
+
     def reset_sweeps(self):
+        """Pine: after an entry lastSweep*Bar and lastBk*Bar are set to na."""
         self.last_sweep_low_bar = None
         self.last_sweep_high_bar = None
+        self.last_bk_long_bar = None
+        self.last_bk_short_bar = None
 
     def step(self, i):
         o, h, l, c = self.o, self.h, self.l, self.c
@@ -640,13 +670,46 @@ class SMCEngine:
                 self.sw_l = l[ci]; self.sw_l_used = False
                 self.tll1 = self.tll2; self.tll2 = (l[ci], ci)
 
-        # BOS
+        # BOS (short-horizon swing structure)
         bos_up = _ok(self.sw_h) and (not self.sw_h_used) and c[i] > self.sw_h
         bos_dn = _ok(self.sw_l) and (not self.sw_l_used) and c[i] < self.sw_l
         if bos_up:
             self.struct_dir = 1; self.sw_h_used = True
         if bos_dn:
             self.struct_dir = -1; self.sw_l_used = True
+
+        # ---- v4: long-horizon market structure (AlgoAlpha logic) ----
+        S = MS_SWING
+        if i >= 2 * S:
+            cj = i - S
+            win_h = h[i - 2 * S:i + 1]
+            win_l = l[i - 2 * S:i + 1]
+            if h[cj] == win_h.max():
+                self.ms_prev_high = h[cj]; self.ms_high_active = True
+            if l[cj] == win_l.min():
+                self.ms_prev_low = l[cj]; self.ms_low_active = True
+        high_src = h[i] if MS_USE_WICKS else c[i]
+        low_src = l[i] if MS_USE_WICKS else c[i]
+        ms_high_broken = bool(self.ms_high_active and high_src > self.ms_prev_high)
+        ms_low_broken = bool(self.ms_low_active and low_src < self.ms_prev_low)
+        if ms_high_broken:
+            self.ms_high_active = False
+        if ms_low_broken:
+            self.ms_low_active = False
+
+        if ms_high_broken:
+            self.bk_long_choch = (self.ms_dir == -1)
+            self.bk_long_lvl = self.ms_prev_high
+            self.last_bk_long_bar = i
+            self.ms_dir = 1
+        if ms_low_broken:
+            self.bk_short_choch = (self.ms_dir == 1)
+            self.bk_short_lvl = self.ms_prev_low
+            self.last_bk_short_bar = i
+            self.ms_dir = -1
+
+        recent_bk_long = self.last_bk_long_bar is not None and (i - self.last_bk_long_bar) <= BK_VALID_BARS
+        recent_bk_short = self.last_bk_short_bar is not None and (i - self.last_bk_short_bar) <= BK_VALID_BARS
 
         # pivot trend lines: rising lows + price above support / falling highs + price below resistance
         tl_up = False
@@ -714,11 +777,14 @@ class SMCEngine:
         flow_bull = USE_FLOW and bool(fa > 0)
         flow_bear = USE_FLOW and bool(fa < 0)
         kz_pt = int(USE_KZ_SCORE and bool(self.kz[i]))
+        ms_pt_long = int(USE_MS_SCORE and self.ms_dir == 1)
+        ms_pt_short = int(USE_MS_SCORE and self.ms_dir == -1)
 
+        # SMC score (0-8): structure, sweep, zone, P/D, delta, trend line, killzone, MS direction
         score_long = (int(self.struct_dir == 1) + int(recent_low) + int(in_bull_zone) + int(in_discount)
-                      + int(flow_bull) + int(tl_up) + kz_pt)
+                      + int(flow_bull) + int(tl_up) + kz_pt + ms_pt_long)
         score_short = (int(self.struct_dir == -1) + int(recent_high) + int(in_bear_zone) + int(in_premium)
-                       + int(flow_bear) + int(tl_down) + kz_pt)
+                       + int(flow_bear) + int(tl_down) + kz_pt + ms_pt_short)
 
         return {
             "score_long": score_long, "score_short": score_short,
@@ -727,11 +793,18 @@ class SMCEngine:
             # bar indexes of the last sweeps (used by the "SMC only after Forced" freshness check)
             "sweep_low_bar": self.last_sweep_low_bar, "sweep_high_bar": self.last_sweep_high_bar,
             "vol_spike": bool(self.vol_spike[i]), "struct_dir": self.struct_dir,
-            # v3 extras (forced-trade vote + structure SL)
+            # forced-trade vote + structure SL
             "tl_up": tl_up, "tl_down": tl_down,
-            "flow_avg": float(fa) if _ok(fa) else 0.0,
+            "flow_avg": float(fa) if fa == fa else 0.0,
             "sw_h": self.sw_h, "sw_l": self.sw_l,
             "killzone": bool(self.kz[i]),
+            # v4 market structure / breakout
+            "ms_dir": self.ms_dir,
+            "ms_high_broken": ms_high_broken, "ms_low_broken": ms_low_broken,
+            "recent_bk_long": recent_bk_long, "recent_bk_short": recent_bk_short,
+            "bk_long_bar": self.last_bk_long_bar, "bk_short_bar": self.last_bk_short_bar,
+            "bk_long_lvl": self.bk_long_lvl, "bk_short_lvl": self.bk_short_lvl,
+            "bk_long_choch": self.bk_long_choch, "bk_short_choch": self.bk_short_choch,
         }
 
 
@@ -739,7 +812,8 @@ class SMCEngine:
 DEFAULT_STATS = {
     "total_trades": 0, "wins": 0, "losses": 0, "sum_pnl": 0.0,
     "best_trade": None, "worst_trade": None,
-    "trend_n": 0, "trend_w": 0, "smc_n": 0, "smc_w": 0, "forced_n": 0, "forced_w": 0,
+    "trend_n": 0, "trend_w": 0, "smc_n": 0, "smc_w": 0,
+    "bk_n": 0, "bk_w": 0, "forced_n": 0, "forced_w": 0,
 }
 
 DEFAULT_STATE = {
@@ -810,7 +884,8 @@ def _fmt_money(v):
 
 def _methods_text():
     return (f"Trend {'ON' if ENABLE_TREND else 'OFF'} | SMC {'ON' if ENABLE_SMC else 'OFF'} | "
-            f"Forced {'ON' if ENABLE_FORCE else 'OFF'}")
+            f"Breakout {'ON' if ENABLE_BREAKOUT else 'OFF'} | Forced {'ON' if ENABLE_FORCE else 'OFF'}")
+
 
 def _trend_emoji(d):
     return "🟢 ▲ Up" if d == 1 else "🔴 ▼ Down" if d == -1 else "⚪ → Flat"
@@ -838,7 +913,7 @@ def build_entry_message(entry, smc, bar_time, delay_sec, tag, htf_line):
     side = entry["side"]
     sgn = 1 if side == "BUY" else -1
     side_icon = "🟢" if side == "BUY" else "🔴"
-    setup_icon = {"TREND": "📈", "SMC": "🧠", "FORCED": "⏰"}.get(entry["setup"], "📈")
+    setup_icon = {"TREND": "📈", "SMC": "🧠", "FORCED": "⏰", "BREAKOUT": "🚀"}.get(entry["setup"], "📈")
     line = "━━━━━━━━━━━━━━"
 
     L = [
@@ -875,7 +950,8 @@ def build_entry_message(entry, smc, bar_time, delay_sec, tag, htf_line):
         L.append(f"🔭 HTF ({HTF_TIMEFRAME}): {_trend_emoji(entry['htf_dir'])}")
     if USE_HTF_EMA:
         L.append(f"📐 HTF EMA ({HTF_EMA_TIMEFRAME} {HTF_EMA_LEN}): {_trend_emoji(entry.get('htf_ema_dir', 0))}")
-    L.append(f"🧠 SMC score (0-7)  Long {smc['score_long']} | Short {smc['score_short']}")
+    L.append(f"🧱 Market structure ({MS_SWING}): {_trend_emoji(smc.get('ms_dir', 0))}")
+    L.append(f"🧠 SMC score (0-8)  Long {smc['score_long']} | Short {smc['score_short']}")
     fc = entry.get("force_confirm")
     if entry["setup"] == "FORCED" and fc:
         if fc.get("checks", 0) > 0:
@@ -891,6 +967,7 @@ def build_entry_message(entry, smc, bar_time, delay_sec, tag, htf_line):
         L.append(f"⏱ Sent {delay_sec:.0f}s after candle close")
     L.append(f"🕒 {bar_time} ({FORCE_TIMEZONE})")
     return "\n".join(L)
+
 
 def build_check_telegram_message(result, state):
     lines = ["📊 [Manual Check] XAUUSD", f"Bar: {result.get('bar_time')} ({FORCE_TIMEZONE})"]
@@ -915,8 +992,10 @@ def build_check_telegram_message(result, state):
             lines.append("Result: no new signal on this bar.")
     lines.append(f"Methods: {_methods_text()}")
     smc_info = result.get("smc") or {}
-    if SMC_AFTER_FORCE and ENABLE_FORCE and ENABLE_SMC and "unlocked" in smc_info:
-        lines.append(f"SMC lock: {'UNLOCKED' if smc_info['unlocked'] else 'locked (waiting on Forced)'}")
+    if "ms_dir" in smc_info:
+        lines.append(f"Market structure ({MS_SWING}): {trend_arrow(smc_info['ms_dir'])}")
+    if SMC_AFTER_FORCE and ENABLE_FORCE and (ENABLE_SMC or ENABLE_BREAKOUT) and "unlocked" in smc_info:
+        lines.append(f"SMC/Breakout lock: {'UNLOCKED' if smc_info['unlocked'] else 'locked (waiting on Forced)'}")
     force_txt = _force_status_text(result.get("force"), state)
     if force_txt:
         lines.append(f"Forced trade: {force_txt}")
@@ -950,13 +1029,13 @@ def build_stats_telegram_message(payload, state):
     ss = payload.get("setup_stats", {})
     lines.append(
         f"Trend {ss.get('trend_w', 0)}/{ss.get('trend_n', 0)} | SMC {ss.get('smc_w', 0)}/{ss.get('smc_n', 0)} | "
-        f"Forced {ss.get('forced_w', 0)}/{ss.get('forced_n', 0)}"
+        f"Breakout {ss.get('bk_w', 0)}/{ss.get('bk_n', 0)} | Forced {ss.get('forced_w', 0)}/{ss.get('forced_n', 0)}"
     )
     lines.append(f"Methods: {_methods_text()}")
     sl_ = payload.get("smc_lock", {})
     if sl_.get("enabled"):
         lines.append(
-            f"SMC-after-Forced: forced fired today {'yes' if sl_.get('forced_fired_today') else 'no'}, "
+            f"SMC/Breakout-after-Forced: forced fired today {'yes' if sl_.get('forced_fired_today') else 'no'}, "
             f"closed {'yes' if sl_.get('forced_closed_today') else 'no'}"
         )
     pos = payload.get("position")
@@ -1013,14 +1092,14 @@ def settle_trade(state, pos, exit_price, result_label, bar_time):
     else:
         s["losses"] += 1
         state["losses_today"] = state.get("losses_today", 0) + 1
-    key = {"SMC": "smc", "FORCED": "forced"}.get(setup, "trend")
+    key = {"SMC": "smc", "FORCED": "forced", "BREAKOUT": "bk"}.get(setup, "trend")
     s[f"{key}_n"] = s.get(f"{key}_n", 0) + 1
     if is_win:
         s[f"{key}_w"] = s.get(f"{key}_w", 0) + 1
     s["best_trade"] = pnl if s["best_trade"] is None else max(s["best_trade"], pnl)
     s["worst_trade"] = pnl if s["worst_trade"] is None else min(s["worst_trade"], pnl)
 
-    # A FORCED trade only unlocks today's SMC if it was ENTERED the same
+    # A FORCED trade only unlocks today's SMC/Breakout if it was ENTERED the same
     # calendar day it closed (a forced trade carried past midnight must not
     # unlock the new day's SMC).
     if setup == "FORCED" and str(pos.get("entry_time", ""))[:10] == str(bar_time)[:10]:
@@ -1043,7 +1122,7 @@ def open_position(e, entry_time):
 
 
 def commit_entry(state, e, bar_time, entry_time=None):
-    """bar_time   = open time of the SIGNAL candle (used for the sweep-reset memory)
+    """bar_time   = open time of the SIGNAL candle (used for the sweep/breakout reset memory)
        entry_time = candle the trade was actually opened in. Exits are only evaluated
                     on candles AFTER it (defaults to bar_time)."""
     state["position"] = open_position(e, entry_time or bar_time)
@@ -1206,8 +1285,8 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_
     """
     Returns (force_entry_now, force_direction, fc_info).
     fc_info is None when the forced method is disabled.
-    v3.1: majority-vote direction + wait for pullback/confirmation candle until
-    the hard cutoff.
+    Majority-vote direction (9 votes incl. market structure) + wait for
+    pullback / confirmation candle until the hard cutoff.
     """
     if not ENABLE_FORCE:
         return False, 0, None
@@ -1225,13 +1304,16 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_
     else:
         dir_old = 1 if ema_fast_last >= ema_slow_last else -1
 
-    # v3.1 majority vote of 9 votes (range -9..+9)
+    # v4 majority vote of 9 votes (range -9..+9):
+    # entry ST, HTF ST, HTF EMA, EMA cross, price vs fast EMA, delta, swing structure,
+    # market-structure direction, trend line
     fa = smc.get("flow_avg", 0.0)
     vote = (st_dir + h_dir + e_dir
             + (1 if ema_fast_last > ema_slow_last else -1)
             + (1 if close_ > ema_fast_last else -1)
             + (1 if fa > 0 else -1 if fa < 0 else 0)
             + int(smc["struct_dir"])
+            + int(smc.get("ms_dir", 0))
             + int(bool(smc.get("tl_up"))) - int(bool(smc.get("tl_down"))))
     if FQ_VOTE:
         force_direction = 1 if vote > 0 else -1 if vote < 0 else dir_old
@@ -1253,7 +1335,7 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_
         pullback_ok, smc["score_long"], smc["score_short"],
     )
 
-    # --- v3.1 timing: inside the window wait for a pullback near the fast EMA
+    # --- timing: inside the window wait for a pullback near the fast EMA
     # AND a confirmation candle in the trade direction. At/after the hard
     # cutoff this is always true, so it never causes a skipped day.
     near_ema = extension_atr <= FQ_PULL_ATR
@@ -1291,16 +1373,17 @@ def compute_force_entry(state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_
     return bool(force_entry_now), force_direction, fc_info
 
 
-# ---------------------- SMC LOCK (SMC only after Forced closes) ----------------------
+# ---------------------- SMC / BREAKOUT LOCK (only after Forced closes) ----------------------
 def _to_ts(v):
     return pd.to_datetime(v) if v else None
 
 
 def smc_lock_status(state, bar_dt):
     """
-    Mirror of the indicator's smcUnlocked + unlock-bar logic.
-    Returns (unlocked, min_incl, min_excl). A sweep formed at time t may only
-    trigger SMC if (min_incl is None or t >= min_incl) and (min_excl is None or t > min_excl).
+    Mirror of the indicator's smcUnlocked + unlock-bar logic (also used by the
+    v4 breakout lock). Returns (unlocked, min_incl, min_excl). A sweep/breakout
+    formed at time t may only trigger if (min_incl is None or t >= min_incl)
+    and (min_excl is None or t > min_excl).
     Must be called when the bot is flat (evaluate_entry only runs when flat).
       - feature off / forced disabled -> always unlocked, every sweep counts
       - before the force time         -> locked
@@ -1365,7 +1448,7 @@ def roll_pullback_state(state, df, i, bar_time, st_bullish, st_bearish, htf_bull
 # ---------------------- TAKE-PROFIT DISTANCES / LIVE ENTRY ----------------------
 def _tp_dists(risk, forced=False):
     """(tp1_distance, tp2_distance) in price points.
-    v3.1: forced trades use their own (smaller) reward multiple FQ_RR."""
+    Forced trades use their own (smaller) reward multiple FQ_RR (indicator logic)."""
     if forced and FQ_USE_RR:
         tp1_d = risk * FQ_RR
         tp2_d = risk * max(FQ_RR, RR2)
@@ -1395,9 +1478,9 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     Evaluate bar i (a CLOSED bar) the way the indicator does. The caller must
     only call this when flat. Returns (entry_dict_or_None, info_dict).
     df needs: emaFast, emaSlow, rsi, atr, st_dir, bars_since_flip, htf_st_dir, htf_ema_dir.
-    Each method (TREND / SMC / FORCED) is gated by its ENABLE_* switch.
-    SMC is additionally gated by the "SMC only after Forced closes" lock.
-    FORCED additionally needs its confirmation checks (FC_*) and v3.1 timing.
+    Each method (TREND / SMC / BREAKOUT / FORCED) is gated by its ENABLE_* switch.
+    SMC and BREAKOUT are additionally gated by the "only after Forced closes" lock.
+    Priority when several fire on the same bar (same as Pine): TREND > SMC > BREAKOUT > FORCED.
     """
     bar = df.iloc[i]
     prev = df.iloc[i - 1]
@@ -1461,7 +1544,7 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     short_cond = ENABLE_TREND and extension_ok and risk_ok and gate_short and trend_short_core
 
     # FORCED method (returns False when ENABLE_FORCE is off). Evaluated BEFORE the
-    # SMC block because it can set force_skipped_today, which unlocks SMC.
+    # SMC / breakout blocks because it can set force_skipped_today, which unlocks them.
     force_entry_now, force_direction, fc_info = compute_force_entry(
         state, bar_dt, bar, smc, h_dir, e_dir, htf_bullish, htf_bearish, extension_atr, risk_ok,
         st_flip_confirmed, bull_confirm, bear_confirm, pullback_ok,
@@ -1469,21 +1552,32 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     force_long = force_entry_now and force_direction == 1
     force_short = force_entry_now and force_direction == -1
 
-    # SMC method: standalone sweep -> confirmation candle, LOCKED until the forced
-    # trade has closed, and only sweeps formed after the unlock count.
+    # SMC / BREAKOUT lock: locked until the forced trade has closed, and only
+    # sweeps / breakouts formed after the unlock count.
     smc_unlocked, min_incl, min_excl = smc_lock_status(state, bar_dt)
     lock_active = SMC_AFTER_FORCE and ENABLE_FORCE
 
-    def _fresh(idx):
-        if idx is None:
-            return False
-        if not lock_active:
-            return True
+    def _after_unlock(idx):
         t = df["datetime"].iloc[idx]
         return (min_incl is None or t >= min_incl) and (min_excl is None or t > min_excl)
 
+    def _fresh(idx):                       # SMC sweeps
+        if idx is None:
+            return False
+        return True if not lock_active else _after_unlock(idx)
+
+    def _fresh_bk(idx):                    # breakouts (own on/off switch, same lock)
+        if idx is None:
+            return False
+        if not BK_AFTER_FORCE or not lock_active:
+            return True
+        return _after_unlock(idx)
+
     fresh_low = _fresh(smc.get("sweep_low_bar"))
     fresh_high = _fresh(smc.get("sweep_high_bar"))
+    fresh_bk_long = _fresh_bk(smc.get("bk_long_bar"))
+    fresh_bk_short = _fresh_bk(smc.get("bk_short_bar"))
+    bk_lock_ok = (not BK_AFTER_FORCE) or smc_unlocked
 
     vol_ok = (not REQUIRE_VOL_SPIKE) or smc["vol_spike"]
     smc_long = (ENABLE_SMC and smc_unlocked and risk_ok and smc["recent_sweep_low"] and fresh_low
@@ -1492,6 +1586,14 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     smc_short = (ENABLE_SMC and smc_unlocked and risk_ok and smc["recent_sweep_high"] and fresh_high
                  and bear_confirm and htf_bearish and rsi_ok_short and vol_ok
                  and smc["score_short"] >= TRIG_MIN_SCORE)
+
+    # v4: market-structure BREAKOUT (BOS / CHoCH): HTF + RSI + score agreement
+    bk_long = (ENABLE_BREAKOUT and bk_lock_ok and risk_ok and smc["recent_bk_long"] and fresh_bk_long
+               and (not BK_ONLY_CHOCH or smc["bk_long_choch"]) and htf_bullish and rsi_ok_long
+               and smc["score_long"] >= BK_MIN_SCORE)
+    bk_short = (ENABLE_BREAKOUT and bk_lock_ok and risk_ok and smc["recent_bk_short"] and fresh_bk_short
+                and (not BK_ONLY_CHOCH or smc["bk_short_choch"]) and htf_bearish and rsi_ok_short
+                and smc["score_short"] >= BK_MIN_SCORE)
 
     info["pending_dir"] = state["pending_dir"]
     info["extension_atr"] = round(float(extension_atr), 3)
@@ -1502,29 +1604,44 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     info["smc_unlocked"] = bool(smc_unlocked)
     info["force_confirm"] = fc_info
 
-    is_long = long_cond or smc_long or force_long
-    is_short = short_cond or smc_short or force_short
+    is_long = long_cond or smc_long or bk_long or force_long
+    is_short = short_cond or smc_short or bk_short or force_short
     if not (is_long or is_short):
         return None, info
 
     sl_dist = min(max(bar["atr"] * SL_MULT, SL_MIN_PTS), SL_MAX_PTS)
     entry = close_
+    is_choch = False
 
     if is_long:
         is_smc = smc_long and not long_cond
-        is_forced = force_long and not long_cond and not smc_long
+        is_bk = bk_long and not long_cond and not smc_long
+        is_forced = force_long and not long_cond and not smc_long and not bk_long
         if is_smc and USE_STRUCTURE_SL and _ok(smc["sweep_low_px"]):
             sl_dist = min(max(close_ - smc["sweep_low_px"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
-        if is_forced and FQ_STRUCT_SL and _ok(smc["sw_l"]):
-            sl_dist = min(max(close_ - smc["sw_l"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+        if is_bk and _ok(smc["bk_long_lvl"]):
+            sl_dist = min(max(close_ - smc["bk_long_lvl"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+            is_choch = bool(smc["bk_long_choch"])
+        if is_forced:
+            if FQ_FIXED_SL:
+                sl_dist = FQ_SL_PTS
+            elif FQ_STRUCT_SL and _ok(smc["sw_l"]):
+                sl_dist = min(max(close_ - smc["sw_l"] + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
         side, sgn = "BUY", 1
     else:
         is_smc = smc_short and not short_cond
-        is_forced = force_short and not short_cond and not smc_short
+        is_bk = bk_short and not short_cond and not smc_short
+        is_forced = force_short and not short_cond and not smc_short and not bk_short
         if is_smc and USE_STRUCTURE_SL and _ok(smc["sweep_high_px"]):
             sl_dist = min(max(smc["sweep_high_px"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
-        if is_forced and FQ_STRUCT_SL and _ok(smc["sw_h"]):
-            sl_dist = min(max(smc["sw_h"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+        if is_bk and _ok(smc["bk_short_lvl"]):
+            sl_dist = min(max(smc["bk_short_lvl"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
+            is_choch = bool(smc["bk_short_choch"])
+        if is_forced:
+            if FQ_FIXED_SL:
+                sl_dist = FQ_SL_PTS
+            elif FQ_STRUCT_SL and _ok(smc["sw_h"]):
+                sl_dist = min(max(smc["sw_h"] - close_ + SL_BUFFER_PTS, SL_MIN_PTS), SL_MAX_PTS)
         side, sgn = "SELL", -1
 
     tp1_dist, tp2_dist = _tp_dists(sl_dist, forced=is_forced)
@@ -1532,12 +1649,13 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
     tp1 = entry + sgn * tp1_dist
     tp2 = entry + sgn * tp2_dist
 
-    setup = "FORCED" if is_forced else "SMC" if is_smc else "TREND"
+    setup = "FORCED" if is_forced else "SMC" if is_smc else "BREAKOUT" if is_bk else "TREND"
     entry_dict = {
         "side": side, "setup": setup, "entry": float(entry), "sl": float(sl),
         "tp1": float(tp1), "tp2": float(tp2),
         "sl_dist": float(sl_dist), "tp1_dist": float(tp1_dist), "tp2_dist": float(tp2_dist),
-        "forced": setup == "FORCED", "smc": setup == "SMC",
+        "forced": setup == "FORCED", "smc": setup == "SMC", "breakout": setup == "BREAKOUT",
+        "choch": bool(is_choch),
         "pullback": USE_PULLBACK_ENTRY and setup == "TREND",
         "htf_dir": h_dir, "htf_ema_dir": e_dir, "st_dir": int(bar["st_dir"]),
         "force_confirm": fc_info,
@@ -1548,11 +1666,11 @@ def evaluate_entry(state, df, i, smc, bars_since_exit):
 # ---------------------- SIGNAL-COUNT BACKTEST (last N signals) ----------------------
 def run_signal_backtest(target_count=120, initial_days=30, max_days=730):
     """
-    Replays the bot's own logic (Trend / SMC / Forced, honouring the ENABLE_*
-    switches, the forced confirmation layer and the SMC-after-Forced lock) on
-    closed bars only, with the same HTF handling, spread, cooldown, loss cap
-    and SMC engine as live, until `target_count` signals are found.
-    (Entries use the signal candle close.)
+    Replays the bot's own logic (Trend / SMC / Breakout / Forced, honouring the
+    ENABLE_* switches, the forced confirmation layer and the SMC/Breakout-after-
+    Forced lock) on closed bars only, with the same HTF handling, spread,
+    cooldown, loss cap and SMC engine as live, until `target_count` signals
+    are found. (Entries use the signal candle close.)
     """
     headers = _capital_session_headers()
     days = initial_days
@@ -1627,7 +1745,8 @@ def run_signal_backtest(target_count=120, initial_days=30, max_days=730):
                     "entry_time": str(bar_dt), "side": entry["side"], "setup": entry["setup"],
                     "entry": round(entry["entry"], 2), "sl": round(entry["sl"], 2),
                     "tp1": round(entry["tp1"], 2), "tp2": round(entry["tp2"], 2),
-                    "forced": entry["forced"], "smc": entry["smc"], "pullback": entry["pullback"],
+                    "forced": entry["forced"], "smc": entry["smc"], "breakout": entry["breakout"],
+                    "pullback": entry["pullback"],
                     "status": "open", "exit": None, "result": None, "points": None, "pnl": None,
                 })
                 open_signal_idx = len(all_signals) - 1
@@ -1645,7 +1764,7 @@ def run_signal_backtest(target_count=120, initial_days=30, max_days=730):
     pnl_values = [s["pnl"] for s in closed]
 
     by_setup = {}
-    for name in ("TREND", "SMC", "FORCED"):
+    for name in ("TREND", "SMC", "BREAKOUT", "FORCED"):
         grp = [s for s in closed if s["setup"] == name]
         by_setup[name] = {"n": len(grp), "wins": sum(1 for s in grp if s["pnl"] > 0),
                           "net_pnl": round(sum(s["pnl"] for s in grp), 2)}
@@ -1747,8 +1866,9 @@ def _check_impl():
             else:
                 sig_df["htf_ema_dir"] = 0
 
-            # Replay the SMC engine over the fetched window. Entries wipe the
-            # sweep memory, so re-apply those wipes at the stored entry times.
+            # Replay the SMC + market-structure engine over the fetched window.
+            # Entries wipe the sweep/breakout memory, so re-apply those wipes at
+            # the stored entry times.
             engine = SMCEngine(sig_df)
             reset_times = set(state.get("smc_reset_times", []))
             smc = None
@@ -1770,7 +1890,7 @@ def _check_impl():
                 "extension_ok": info.get("extension_ok"),
             }
             result["smc"] = {"score_long": smc["score_long"], "score_short": smc["score_short"],
-                             "structure": smc["struct_dir"],
+                             "structure": smc["struct_dir"], "ms_dir": smc["ms_dir"],
                              "unlocked": info.get("smc_unlocked"),
                              "killzone": smc.get("killzone")}
             result["htf_ema_dir"] = info.get("htf_ema_dir")
@@ -1795,14 +1915,19 @@ def _check_impl():
                     entry_time_for_pos = str(live["datetime"])
 
                 commit_entry(state, entry, bar_time, entry_time=entry_time_for_pos)
-                tag = {"FORCED": "(Forced Daily)", "SMC": "(SMC Sweep)"}.get(
-                    entry["setup"], "(Trend, Pullback)" if entry["pullback"] else "(Trend)")
+                if entry["setup"] == "BREAKOUT":
+                    tag = "(Breakout CHoCH)" if entry.get("choch") else "(Breakout BOS)"
+                else:
+                    tag = {"FORCED": "(Forced Daily)", "SMC": "(SMC Sweep)"}.get(
+                        entry["setup"], "(Trend, Pullback)" if entry["pullback"] else "(Trend)")
                 htf_line = f"HTF Supertrend ({HTF_TIMEFRAME}): {trend_arrow(entry['htf_dir'])}" if USE_HTF else ""
                 msg = build_entry_message(entry, smc, bar_time, delay_sec, tag, htf_line)
                 send_telegram(msg)
                 result.update({
                     "event": "entry", "side": entry["side"], "setup": entry["setup"],
-                    "forced": entry["forced"], "smc_entry": entry["smc"], "pullback": entry["pullback"],
+                    "forced": entry["forced"], "smc_entry": entry["smc"],
+                    "breakout_entry": entry["breakout"], "choch": entry.get("choch", False),
+                    "pullback": entry["pullback"],
                     "message": msg, "entry": entry["entry"], "sl": entry["sl"],
                     "tp1": entry["tp1"], "tp2": entry["tp2"],
                     "signal_close": entry.get("signal_close"), "delay_sec": round(delay_sec, 1),
@@ -1813,7 +1938,8 @@ def _check_impl():
 
     state = load_state()
     result["position"] = state.get("position")
-    result["trade_methods"] = {"trend": ENABLE_TREND, "smc": ENABLE_SMC, "forced": ENABLE_FORCE}
+    result["trade_methods"] = {"trend": ENABLE_TREND, "smc": ENABLE_SMC,
+                               "breakout": ENABLE_BREAKOUT, "forced": ENABLE_FORCE}
     result["smc_after_force"] = SMC_AFTER_FORCE
     if result.get("force") is not None:
         result["force_status"] = _force_status_text(result["force"], state)
@@ -1844,6 +1970,16 @@ def _force_confirmation_config():
     }
 
 
+def _breakout_config():
+    return {
+        "enabled": ENABLE_BREAKOUT, "ms_swing": MS_SWING,
+        "confirmation": "Wicks" if MS_USE_WICKS else "Candle Close",
+        "only_choch": BK_ONLY_CHOCH, "valid_bars": BK_VALID_BARS,
+        "min_score": BK_MIN_SCORE, "after_force": BK_AFTER_FORCE,
+        "ms_score_point": USE_MS_SCORE,
+    }
+
+
 @app.route("/stats", methods=["GET"])
 def stats():
     state = load_state()
@@ -1858,8 +1994,10 @@ def stats():
         "net_pnl": round(s["sum_pnl"], 2),
         "best_trade": s["best_trade"], "worst_trade": s["worst_trade"],
         "setup_stats": {k: s.get(k, 0) for k in
-                        ("trend_n", "trend_w", "smc_n", "smc_w", "forced_n", "forced_w")},
-        "trade_methods": {"trend": ENABLE_TREND, "smc": ENABLE_SMC, "forced": ENABLE_FORCE},
+                        ("trend_n", "trend_w", "smc_n", "smc_w", "bk_n", "bk_w", "forced_n", "forced_w")},
+        "trade_methods": {"trend": ENABLE_TREND, "smc": ENABLE_SMC,
+                          "breakout": ENABLE_BREAKOUT, "forced": ENABLE_FORCE},
+        "breakout": _breakout_config(),
         "smc_lock": {
             "enabled": bool(SMC_AFTER_FORCE and ENABLE_FORCE),
             "forced_fired_today": state.get("force_fired_today", False),
@@ -1879,9 +2017,10 @@ def stats():
             "hard_cutoff_hour": FORCE_HARD_HOUR, "hard_cutoff_minute": FORCE_HARD_MINUTE,
             "skip_if_never_valid": FORCE_SKIP_IF_NEVER_VALID,
             "confirmation": _force_confirmation_config(),
-            "quality_v31": {
+            "quality": {
                 "vote": FQ_VOTE, "wait_pullback": FQ_WAIT_PULL, "pullback_atr": FQ_PULL_ATR,
-                "structure_sl": FQ_STRUCT_SL, "use_rr": FQ_USE_RR, "rr": FQ_RR,
+                "structure_sl": FQ_STRUCT_SL, "fixed_sl": FQ_FIXED_SL, "fixed_sl_pts": FQ_SL_PTS,
+                "use_rr": FQ_USE_RR, "rr": FQ_RR,
             },
         },
         "risk_guard": {
@@ -1929,6 +2068,7 @@ def signals_history():
             f"Win rate: {result['win_rate']}% ({result['wins']}W / {result['losses']}L)\n"
             f"Net P&L: {'+' if result['net_pnl'] >= 0 else '-'}${abs(result['net_pnl']):.2f}\n"
             f"Trend {bs['TREND']['wins']}/{bs['TREND']['n']} | SMC {bs['SMC']['wins']}/{bs['SMC']['n']} | "
+            f"Breakout {bs['BREAKOUT']['wins']}/{bs['BREAKOUT']['n']} | "
             f"Forced {bs['FORCED']['wins']}/{bs['FORCED']['n']}\n"
             f"Methods: {_methods_text()}"
         )
@@ -1989,15 +2129,17 @@ def capital_status():
 def health():
     return jsonify({
         "status": "ok",
-        "synced_with": "Gold Signal Terminal v3.1 (Trend + SMC + Flow Proxy + HTF EMA + Forced v3.1)",
+        "synced_with": "Gold Signal Terminal v4.0 (Trend + SMC + Flow Proxy + HTF EMA + MS Breakout + Forced)",
         "data_provider": "Capital.com",
         "capital_configured": bool(CAPITAL_API_KEY and CAPITAL_IDENTIFIER and CAPITAL_PASSWORD),
         "capital_base_url": CAPITAL_BASE_URL,
         "symbol": SYMBOL,
         "timeframe": TIMEFRAME,
         "signals_evaluated_on": "last closed bar",
-        "trade_methods": {"trend": ENABLE_TREND, "smc": ENABLE_SMC, "forced": ENABLE_FORCE},
+        "trade_methods": {"trend": ENABLE_TREND, "smc": ENABLE_SMC,
+                          "breakout": ENABLE_BREAKOUT, "forced": ENABLE_FORCE},
         "smc_after_force": SMC_AFTER_FORCE,
+        "breakout": _breakout_config(),
         "supertrend": f"ATR {ST_ATR_PERIOD} / factor {ST_FACTOR}",
         "rsi": f"len {RSI_LEN}, block buys > {RSI_OB}, block sells < {RSI_OS}",
         "ema": f"{FAST_LEN}/{SLOW_LEN}",
@@ -2010,7 +2152,8 @@ def health():
             "trigger": ENABLE_SMC, "trigger_min_score": TRIG_MIN_SCORE,
             "swing_len": SWING_LEN, "sweep_lookback": SWEEP_LOOKBACK,
             "structure_sl": USE_STRUCTURE_SL, "flow_proxy": USE_FLOW,
-            "score_max": 7, "trendline_point": USE_TL_SCORE, "killzone_point": USE_KZ_SCORE,
+            "score_max": 8, "trendline_point": USE_TL_SCORE, "killzone_point": USE_KZ_SCORE,
+            "market_structure_point": USE_MS_SCORE,
         },
         "use_pullback_entry": USE_PULLBACK_ENTRY,
         "pullback_max_atr": PULLBACK_MAX_ATR,
@@ -2028,8 +2171,9 @@ def health():
         "force_require_quality_filters": FORCE_REQUIRE_QUALITY_FILTERS,
         "force_skip_if_never_valid": FORCE_SKIP_IF_NEVER_VALID,
         "force_confirmation": _force_confirmation_config(),
-        "force_quality_v31": {"vote": FQ_VOTE, "wait_pullback": FQ_WAIT_PULL, "pullback_atr": FQ_PULL_ATR,
-                              "structure_sl": FQ_STRUCT_SL, "use_rr": FQ_USE_RR, "rr": FQ_RR},
+        "force_quality": {"vote": FQ_VOTE, "wait_pullback": FQ_WAIT_PULL, "pullback_atr": FQ_PULL_ATR,
+                          "structure_sl": FQ_STRUCT_SL, "fixed_sl": FQ_FIXED_SL, "fixed_sl_pts": FQ_SL_PTS,
+                          "use_rr": FQ_USE_RR, "rr": FQ_RR},
         "disable_weekend_signals": DISABLE_WEEKEND_SIGNALS,
         "trading_hours": f"{TRADING_START_HOUR:02d}:{TRADING_START_MINUTE:02d}-{TRADING_END_HOUR:02d}:{TRADING_END_MINUTE:02d}" if USE_TRADING_HOURS else None,
         "selected_days": [name for name, flag in _DAY_LABEL_FLAGS if flag] if USE_DAY_FILTER else None,
@@ -2214,7 +2358,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="mark">Au</div>
       <div>
         <h1>XAUUSD Signal Desk</h1>
-        <div class="sub">Trend + SMC + Flow proxy + HTF EMA engine</div>
+        <div class="sub">Trend + SMC + Breakout + Flow proxy + HTF EMA engine</div>
       </div>
     </div>
     <div class="live-pill"><span class="dot"></span> engine online</div>
@@ -2299,6 +2443,7 @@ function fmtPrice(v){
 function esc(s){
   return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 }
+function arrow(d){ return d === 1 ? '▲' : d === -1 ? '▼' : '→'; }
 
 async function runCheck(){
   const btn = document.getElementById('btnCheck');
@@ -2370,6 +2515,7 @@ function methodsKv(m){
     <div class="section-label">Trade Methods</div>
     <div class="kv"><span class="k">Trend (EMA-cross)</span><span class="v">${on(m.trend)}</span></div>
     <div class="kv"><span class="k">SMC (Sweep)</span><span class="v">${on(m.smc)}</span></div>
+    <div class="kv"><span class="k">Breakout (BOS / CHoCH)</span><span class="v">${on(m.breakout)}</span></div>
     <div class="kv"><span class="k">Forced daily</span><span class="v">${on(m.forced)}</span></div>
   `;
 }
@@ -2391,10 +2537,11 @@ function renderCheck(data){
   let entryBlock = '';
   if(data.event === 'entry'){
     const sideClass = data.side === 'BUY' ? 'buy' : 'sell';
+    const mark = data.forced ? ' ⚡' : (data.smc_entry ? ' ◆' : (data.breakout_entry ? ' 🚀' : ''));
     entryBlock = `
       <div class="section-label">New Signal</div>
       <div class="grid5">
-        <div class="stat-box"><div class="k">Side</div><div class="v side-tag ${sideClass}">${data.side}${data.forced ? ' ⚡' : (data.smc_entry ? ' ◆' : '')}</div></div>
+        <div class="stat-box"><div class="k">Side</div><div class="v side-tag ${sideClass}">${data.side}${mark}</div></div>
         <div class="stat-box"><div class="k">Setup</div><div class="v gold" style="font-size:13px">${esc(data.setup || '—')}</div></div>
         <div class="stat-box"><div class="k">Entry</div><div class="v gold">${fmtPrice(data.entry)}</div></div>
         <div class="stat-box"><div class="k">Stop Loss</div><div class="v neg">${fmtPrice(data.sl)}</div></div>
@@ -2402,6 +2549,7 @@ function renderCheck(data){
       </div>
       ${data.forced ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">⚡ Opened by the Daily Trade Guarantee fallback (vote direction, confirmation checks + pullback timing), not the organic signal stack.</p>` : ''}
       ${data.smc_entry ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">◆ Standalone SMC setup: liquidity sweep + confirmation candle.</p>` : ''}
+      ${data.breakout_entry ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">🚀 Market-structure breakout (${data.choch ? 'CHoCH — direction change' : 'BOS — continuation'}); SL beyond the broken level.</p>` : ''}
       ${data.pullback ? `<p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">↩ Opened after a pullback confirmation, not on the initial cross bar.</p>` : ''}
     `;
   }
@@ -2413,15 +2561,18 @@ function renderCheck(data){
   }
   let smcBlock = '';
   if(data.smc){
-    smcBlock = `<div class="kv"><span class="k">SMC score L / S (0-7)</span><span class="v">${data.smc.score_long} / ${data.smc.score_short}</span></div>`;
+    smcBlock = `<div class="kv"><span class="k">SMC score L / S (0-8)</span><span class="v">${data.smc.score_long} / ${data.smc.score_short}</span></div>`;
+    if(data.smc.ms_dir !== undefined && data.smc.ms_dir !== null){
+      smcBlock += `<div class="kv"><span class="k">Market structure (BOS / CHoCH)</span><span class="v">${arrow(data.smc.ms_dir)}</span></div>`;
+    }
     if(data.smc.killzone !== undefined && data.smc.killzone !== null){
       smcBlock += `<div class="kv"><span class="k">Killzone (London / NY)</span><span class="v">${data.smc.killzone ? 'Inside' : '—'}</span></div>`;
     }
     if(data.htf_ema_dir !== undefined && data.htf_ema_dir !== null){
-      smcBlock += `<div class="kv"><span class="k">HTF EMA trend</span><span class="v">${data.htf_ema_dir === 1 ? '▲' : data.htf_ema_dir === -1 ? '▼' : '→'}</span></div>`;
+      smcBlock += `<div class="kv"><span class="k">HTF EMA trend</span><span class="v">${arrow(data.htf_ema_dir)}</span></div>`;
     }
     if(data.smc_after_force && data.trade_methods && data.trade_methods.forced && data.smc.unlocked !== undefined && data.smc.unlocked !== null){
-      smcBlock += `<div class="kv"><span class="k">SMC lock (after Forced)</span><span class="v">${data.smc.unlocked ? 'UNLOCKED' : 'Locked (waiting on Forced)'}</span></div>`;
+      smcBlock += `<div class="kv"><span class="k">SMC / Breakout lock (after Forced)</span><span class="v">${data.smc.unlocked ? 'UNLOCKED' : 'Locked (waiting on Forced)'}</span></div>`;
     }
   }
 
@@ -2430,7 +2581,7 @@ function renderCheck(data){
     const f = data.force;
     forceBlock = `
       <div class="kv"><span class="k">Forced trade</span><span class="v">${esc(data.force_status || '—')}</span></div>
-      <div class="kv"><span class="k">Forced vote (-9..+9)</span><span class="v">${f.vote > 0 ? '+' : ''}${f.vote} ${f.direction === 1 ? '▲' : f.direction === -1 ? '▼' : '→'}</span></div>
+      <div class="kv"><span class="k">Forced vote (-9..+9)</span><span class="v">${f.vote > 0 ? '+' : ''}${f.vote} ${arrow(f.direction)}</span></div>
       <div class="kv"><span class="k">Forced confirm (passed / needed)</span><span class="v">${f.passed} / ${f.needed} of ${f.checks} checks</span></div>
       <div class="kv"><span class="k">Forced quality (RSI + extension)</span><span class="v">${f.quality_ok ? 'OK' : 'Blocked'}</span></div>
       <div class="kv"><span class="k">Forced timing (pullback + candle)</span><span class="v">${f.timing_ok ? 'OK' : 'Waiting'}</span></div>
@@ -2494,6 +2645,7 @@ function renderStats(data){
   const ss = data.setup_stats || {};
   const rg = data.risk_guard || {};
   const sl = data.smc_lock || {};
+  const bk = data.breakout || {};
 
   document.getElementById('results').innerHTML = `
     <div class="panel">
@@ -2511,7 +2663,7 @@ function renderStats(data){
 
         ${methodsKv(data.trade_methods)}
 
-        <div class="section-label">SMC Lock (SMC only after Forced closes)</div>
+        <div class="section-label">SMC / Breakout Lock (only after Forced closes)</div>
         <div class="kv"><span class="k">Lock enabled</span><span class="v">${sl.enabled ? 'Yes' : 'No'}</span></div>
         <div class="kv"><span class="k">Forced fired today</span><span class="v">${sl.forced_fired_today ? 'Yes' : 'No'}</span></div>
         <div class="kv"><span class="k">Forced closed today</span><span class="v">${sl.forced_closed_today ? 'Yes' : 'No'}</span></div>
@@ -2520,7 +2672,12 @@ function renderStats(data){
         <div class="section-label">By Setup (wins / trades)</div>
         <div class="kv"><span class="k">Trend</span><span class="v">${ss.trend_w || 0} / ${ss.trend_n || 0}</span></div>
         <div class="kv"><span class="k">SMC</span><span class="v">${ss.smc_w || 0} / ${ss.smc_n || 0}</span></div>
+        <div class="kv"><span class="k">Breakout</span><span class="v">${ss.bk_w || 0} / ${ss.bk_n || 0}</span></div>
         <div class="kv"><span class="k">Forced</span><span class="v">${ss.forced_w || 0} / ${ss.forced_n || 0}</span></div>
+
+        <div class="section-label">Breakout Settings</div>
+        <div class="kv"><span class="k">Structure pivots / confirmation</span><span class="v">${bk.ms_swing || '—'} / ${esc(bk.confirmation || '—')}</span></div>
+        <div class="kv"><span class="k">Min score / valid bars / only CHoCH</span><span class="v">${bk.min_score ?? '—'} / ${bk.valid_bars ?? '—'} / ${bk.only_choch ? 'Yes' : 'No'}</span></div>
 
         <div class="section-label">Current Position</div>
         ${positionKv(data.position)}
@@ -2561,7 +2718,7 @@ function renderSignals(data){
   const rows = (data.signals || []).map(s => {
     const sideClass = s.side === 'BUY' ? 'buy' : 'sell';
     const pnlC = s.pnl > 0 ? 'pos' : (s.pnl < 0 ? 'neg' : '');
-    const tag = s.forced ? ' ⚡' : (s.smc ? ' ◆' : (s.pullback ? ' ↩' : ''));
+    const tag = s.forced ? ' ⚡' : (s.smc ? ' ◆' : (s.breakout ? ' 🚀' : (s.pullback ? ' ↩' : '')));
     const statusLabel = s.status === 'open' ? '<span class="badge neutral">Open</span>' : esc(s.result || '—');
     return `
       <tr>
@@ -2575,7 +2732,7 @@ function renderSignals(data){
     `;
   }).join('') || `<tr><td colspan="6" style="color:var(--text-faint);text-align:center;">No signals found in the scanned window</td></tr>`;
 
-  const setupLine = ['TREND','SMC','FORCED'].map(k => {
+  const setupLine = ['TREND','SMC','BREAKOUT','FORCED'].map(k => {
     const b = bs[k] || {n:0,wins:0,net_pnl:0};
     return `${k} ${b.wins}/${b.n} (${fmtMoney(b.net_pnl)})`;
   }).join(' · ');
